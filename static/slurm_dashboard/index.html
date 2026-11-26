@@ -2162,11 +2162,30 @@ python3 /path/to/my_mcp_server.py
         if (data.status === "success" && !data.is_error) {
           statusBadge.className = "badge badge-running";
           statusBadge.textContent = "Success";
-          outPre.textContent = typeof data.output === "object" ? JSON.stringify(data.output, null, 2) : (data.output || "Completed (empty response)");
+          
+          let formattedOutput = data.output;
+          if (typeof data.output === "string") {
+            try {
+              const parsed = JSON.parse(data.output);
+              formattedOutput = JSON.stringify(parsed, null, 2);
+            } catch (e) {
+              // Not JSON, keep plain text
+            }
+          } else if (typeof data.output === "object" && data.output !== null) {
+            formattedOutput = JSON.stringify(data.output, null, 2);
+          }
+          outPre.textContent = formattedOutput || "Completed (empty response)";
         } else {
           statusBadge.className = "badge badge-failed";
           statusBadge.textContent = "Error";
-          outPre.textContent = data.output || data.detail || "Execution failed.";
+          let errOutput = data.output || data.detail || "Execution failed.";
+          if (typeof errOutput === "string") {
+            try {
+              const parsedErr = JSON.parse(errOutput);
+              errOutput = JSON.stringify(parsedErr, null, 2);
+            } catch (e) {}
+          }
+          outPre.textContent = errOutput;
         }
       } catch (err) {
         statusBadge.className = "badge badge-failed";

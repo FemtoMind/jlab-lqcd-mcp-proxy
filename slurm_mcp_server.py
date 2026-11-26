@@ -1624,9 +1624,8 @@ async def cancel_mcp_server_by_name(
 
 # Check whether there is idle computing nodes for the client
 @slurm_mcp.tool(
-    description="""
-    Return the number of idle computing nodes at Jlab so the client can decide whether to 
-    launch an mcp server by submitting a slurm job.
+    description="""Return the number of idle computing nodes at Jlab so the client can 
+    decide whether to launch an mcp server by submitting a slurm job.
     """,
     tags={"slurm", "Jlab"},
 )
@@ -1948,8 +1947,7 @@ async def epilogue_mcp_slurm_server(
 
 # Return all available mcp servers for a logged user
 @slurm_mcp.tool(
-    description="""
-    Get all available mcp slurm servers created by the logged in user.
+    description="""Get all available mcp slurm servers created by the logged in user.
     """,
     tags={"slurm", "Jlab"},
 )
@@ -1969,8 +1967,7 @@ async def get_my_mcp_servers(unused: str = "") -> list[cdata.SlurmMcpServer]:
 
 # Return all available mcp servers on the system
 @slurm_mcp.tool(
-    description="""
-    Get all available mcp slurm servers created on the system.
+    description="""Get all available mcp slurm servers created on the system.
     """,
     tags={"slurm", "Jlab"},
 )
@@ -1992,8 +1989,7 @@ async def get_all_mcp_servers(unused: str = "") -> list[cdata.SlurmMcpServer]:
 # Launch MCP Server on Slurm or Cloud
 # Now we just return slurm backend server information
 @slurm_mcp.tool(
-    description="""
-    Launch an MCP Server on Slurm cluster at Jlab. 
+    description="""Launch an MCP Server on Slurm cluster at Jlab. 
     The server will be registered with the Proxy server.
     """,
     tags={"slurm", "Jlab"},
@@ -2110,8 +2106,7 @@ async def launch_mcp_server_script_on_slurm(
 # Launch MCP Server on Slurm using a complete slurm submission script
 # Now we just return slurm backend server information
 @slurm_mcp.tool(
-    description="""
-    Launch an MCP Server on Slurm cluster at Jlab using a complete slurm submission script in string format. 
+    description="""Launch an MCP Server on Slurm cluster at Jlab using a complete slurm submission script in string format. 
     The MCP name is the same as the job name which is specified inside the script.
     The server will be registered with the Proxy server. If base64_content is true, the submission 
     script will be decoded from base64 string.
@@ -2154,8 +2149,7 @@ async def launch_mcp_server_using_script(
 # is available on the machine where the proxy server is running.
 # Now we just return slurm backend server information
 @slurm_mcp.tool(
-    description="""
-    Launch an MCP Server on Slurm cluster at Jlab using a complete slurm submission file
+    description="""Launch an MCP Server on Slurm cluster at Jlab using a complete slurm submission file
     that is on the machine where the proxy server is running. 
     The MCP name is the same as the job name which is specified inside the script.
     The server will be registered with the Proxy server.
@@ -2422,8 +2416,7 @@ async def call_backend_tool(
 
 @slurm_mcp.tool(
     name="submit_regular_slurm_job",
-    description="""
-    Submit a regular Slurm batch job to the JLab LQCD cluster using a complete Slurm batch submission script.
+    description="""Submit a regular Slurm batch job to the JLab LQCD cluster using a complete Slurm batch submission script.
     The job is submitted on behalf of the authenticated session user.
     If base64_content is True, the submission script will be decoded from base64 string.
     """,
@@ -2496,8 +2489,7 @@ async def submit_regular_slurm_job(
 
 @slurm_mcp.tool(
     name="submit_regular_slurm_job_using_file",
-    description="""
-    Submit a regular Slurm batch job using a script file available on the machine where the proxy server is running.
+    description="""Submit a regular Slurm batch job using a script file available on the machine where the proxy server is running.
     The job is submitted on behalf of the authenticated session user.
     """,
     tags={"slurm", "regular_slurm", "Jlab"},
@@ -2628,6 +2620,212 @@ async def get_regular_slurm_job_logs(
             or ""
         )
     return await lqcd_slurm_manager.get_regular_job_logs(job_id, user)
+
+
+# ===========================================================================
+# Web Search & Page Fetching Tools (Bridged for Compute Nodes / Codex)
+# ===========================================================================
+from web_tools import duckduckgo_search, fetch_web_page
+from github_tools import (
+    github_get_file_content,
+    github_create_pull_request,
+    github_merge_pull_request,
+    github_search_code,
+    github_create_or_update_file,
+    github_create_branch,
+    github_delete_branch,
+)
+
+
+@slurm_mcp.tool(
+    name="web_search",
+    description="Search the web using DuckDuckGo to find current information, documentation, news, or weather. Returns top search results with titles, URLs, and snippets.",
+    tags={"web", "search"},
+)
+async def web_search(
+    query: str,
+    max_results: int = 5,
+    ctx: Optional[ServerContext] = None,
+) -> list[dict[str, str]]:
+    """Search the web using DuckDuckGo."""
+    lqcd_logger.info(f"Web search requested for query: '{query}' (max_results={max_results})")
+    # Run synchronous HTTP network call in threadpool so event loop remains unblocked
+    return await asyncio.to_thread(duckduckgo_search, query=query, max_results=max_results)
+
+
+@slurm_mcp.tool(
+    name="web_fetch",
+    description="Fetch and extract readable text from a public web page URL (HTTP/HTTPS). Strips HTML tags, navigation, and scripts.",
+    tags={"web", "fetch"},
+)
+async def web_fetch(
+    url: str,
+    max_chars: int = 4000,
+    ctx: Optional[ServerContext] = None,
+) -> str:
+    """Fetch text content from a public web URL."""
+    lqcd_logger.info(f"Web fetch requested for URL: '{url}' (max_chars={max_chars})")
+    return await asyncio.to_thread(fetch_web_page, url=url, max_chars=max_chars)
+
+
+# ===========================================================================
+# GitHub REST API Tools (Bridged for Compute Nodes / Codex using User's PAT)
+# ===========================================================================
+@slurm_mcp.tool(
+    name="github_get_file",
+    description="Read file contents or list a directory from a GitHub repository via GitHub REST API. Parameter repo should be 'owner/repo'. If token is omitted, falls back to GITHUB_TOKEN environment variable.",
+    tags={"github", "git"},
+)
+async def github_get_file(
+    repo: str,
+    path: str = "",
+    ref: Optional[str] = None,
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Get file contents or directory from GitHub."""
+    lqcd_logger.info(f"GitHub get file: repo='{repo}', path='{path}', ref='{ref}'")
+    return await asyncio.to_thread(
+        github_get_file_content, repo=repo, path=path, ref=ref, token=token
+    )
+
+
+@slurm_mcp.tool(
+    name="github_search_code",
+    description="Search code across GitHub or inside a specific repository via GitHub REST API. Returns matching files, paths, and repositories.",
+    tags={"github", "git", "search"},
+)
+async def github_search(
+    query: str,
+    repo: Optional[str] = None,
+    max_results: int = 5,
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> list[dict[str, Any]]:
+    """Search code on GitHub."""
+    lqcd_logger.info(f"GitHub code search: query='{query}', repo='{repo}'")
+    return await asyncio.to_thread(
+        github_search_code, query=query, repo=repo, max_results=max_results, token=token
+    )
+
+
+@slurm_mcp.tool(
+    name="github_create_pr",
+    description="Open a Pull Request on GitHub via REST API. Parameter repo should be 'owner/repo', head is the branch containing changes, and base is the branch to merge into (default: 'main').",
+    tags={"github", "git", "pr"},
+)
+async def github_create_pr(
+    repo: str,
+    title: str,
+    head: str,
+    base: str = "main",
+    body: str = "",
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Create a Pull Request on GitHub."""
+    lqcd_logger.info(f"GitHub create PR on {repo}: '{title}' ({head} -> {base})")
+    return await asyncio.to_thread(
+        github_create_pull_request, repo=repo, title=title, head=head, base=base, body=body, token=token
+    )
+
+
+@slurm_mcp.tool(
+    name="github_merge_pr",
+    description="Merge an open Pull Request on GitHub via REST API. merge_method can be 'merge', 'squash', or 'rebase' (default: 'merge').",
+    tags={"github", "git", "pr"},
+)
+async def github_merge_pr(
+    repo: str,
+    pull_number: int,
+    commit_title: Optional[str] = None,
+    merge_method: str = "merge",
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Merge a Pull Request on GitHub."""
+    lqcd_logger.info(f"GitHub merge PR on {repo}: #{pull_number} method='{merge_method}'")
+    return await asyncio.to_thread(
+        github_merge_pull_request,
+        repo=repo,
+        pull_number=pull_number,
+        commit_title=commit_title,
+        merge_method=merge_method,
+        token=token,
+    )
+
+
+@slurm_mcp.tool(
+    name="github_commit_file",
+    description="Create or update a single file in a GitHub repository directly via REST API. Automatically detects sha if file already exists.",
+    tags={"github", "git"},
+)
+async def github_commit_file(
+    repo: str,
+    path: str,
+    content: str,
+    commit_message: str,
+    branch: str = "main",
+    sha: Optional[str] = None,
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Create or update a file in GitHub repository."""
+    lqcd_logger.info(f"GitHub commit file: repo='{repo}', path='{path}', branch='{branch}'")
+    return await asyncio.to_thread(
+        github_create_or_update_file,
+        repo=repo,
+        path=path,
+        content=content,
+        commit_message=commit_message,
+        branch=branch,
+        sha=sha,
+        token=token,
+    )
+
+
+@slurm_mcp.tool(
+    name="github_create_branch",
+    description="Create a new branch in a GitHub repository from an existing branch. Parameter repo should be 'owner/repo'.",
+    tags={"github", "git"},
+)
+async def github_create_branch_tool(
+    repo: str,
+    new_branch: str,
+    from_branch: str = "main",
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Create a new branch in a GitHub repository."""
+    lqcd_logger.info(f"GitHub create branch on {repo}: '{new_branch}' from '{from_branch}'")
+    return await asyncio.to_thread(
+        github_create_branch,
+        repo=repo,
+        new_branch=new_branch,
+        from_branch=from_branch,
+        token=token,
+    )
+
+
+@slurm_mcp.tool(
+    name="github_delete_branch",
+    description="Delete a branch from a GitHub repository. Parameter repo should be 'owner/repo'.",
+    tags={"github", "git"},
+)
+async def github_delete_branch_tool(
+    repo: str,
+    branch: str,
+    token: Optional[str] = None,
+    ctx: Optional[ServerContext] = None,
+) -> dict[str, Any]:
+    """Delete a branch from a GitHub repository."""
+    lqcd_logger.info(f"GitHub delete branch on {repo}: '{branch}'")
+    return await asyncio.to_thread(
+        github_delete_branch,
+        repo=repo,
+        branch=branch,
+        token=token,
+    )
 
 
 # import UI part of the server

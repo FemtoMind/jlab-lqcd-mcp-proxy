@@ -76,6 +76,7 @@ class CodexState:
     extra_env: dict[str, str] = field(default_factory=dict)
     current_session_id: Optional[str] = None
     active_process: Optional[asyncio.subprocess.Process] = None
+    proxy_url: Optional[str] = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def update_config(
@@ -87,6 +88,7 @@ class CodexState:
         config_overrides: Optional[list[str]] = None,
         extra_env: Optional[Union[dict[str, str], str]] = None,
         session_id: Optional[str] = None,
+        proxy_url: Optional[str] = None,
     ):
         async with self._lock:
             if cli_command is not None:
@@ -101,6 +103,8 @@ class CodexState:
                 self.config_overrides = config_overrides
             if session_id is not None:
                 self.current_session_id = session_id
+            if proxy_url is not None:
+                self.proxy_url = proxy_url
             if extra_env is not None:
                 parsed_env = normalize_extra_env(extra_env)
                 if parsed_env:
@@ -141,6 +145,7 @@ class CodexState:
                 "profile": self.profile,
                 "model": self.model,
                 "workdir": self.workdir or os.getcwd(),
+                "proxy_url": self.proxy_url,
                 "config_overrides": self.config_overrides,
                 "configured_env_vars": configured_env_keys,
             }
@@ -212,7 +217,15 @@ async def run_codex_process(
 
     cmd_tokens = resolve_cli_command(active_cli)
 
+    # Base command: place top-level options like -p <profile> and -C <workdir>
+    # before the subcommand (e.g. `codex -C /path -p openrouter exec resume ...`)
     args = list(cmd_tokens)
+    if os.path.isdir(active_workdir):
+        args.extend(["-C", active_workdir])
+
+    if active_profile:
+        args.extend(["-p", active_profile])
+
     args.append("exec")
 
     # If an active session exists (either passed or cached), resume it
@@ -223,17 +236,19 @@ async def run_codex_process(
     args.append("--json")
     args.append("--skip-git-repo-check")
 
-    if active_profile:
-        args.extend(["-p", active_profile])
-
     if active_model:
         args.extend(["-m", active_model])
 
     for override in active_overrides:
         args.extend(["-c", override])
 
-    if os.path.isdir(active_workdir):
-        args.extend(["-C", active_workdir])
+    # If proxy_url is configured, automatically inject the proxy's MCP endpoint
+    # so Codex can use the proxy's web_search and web_fetch tools!
+    if state.proxy_url:
+        base_proxy = state.proxy_url.rstrip("/")
+        # The main LQCD proxy mounts FastMCP under /jlab/
+        proxy_mcp_endpoint = f"{base_proxy}/jlab/"
+        args.extend(["-c", f'mcp_servers.jlab_proxy.url="{proxy_mcp_endpoint}"'])
 
     if bypass_sandbox:
         args.append("--dangerously-bypass-approvals-and-sandbox")
@@ -251,10 +266,12 @@ async def run_codex_process(
 
     proc = await asyncio.create_subprocess_exec(
         *args,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=active_workdir,
         env=env,
+        limit=16 * 1024 * 1024,  # 16 MB buffer to handle large tool outputs and search payloads
     )
 
     tracked_session_id = active_session_id or f"codex-proc-{proc.pid}"
@@ -277,24 +294,35 @@ async def run_codex_process(
                 event_data = json.loads(line_str)
                 events.append(event_data)
 
-                # Capture session ID emitted by Codex runtime
+                # Capture session / thread ID emitted by Codex runtime
                 if isinstance(event_data, dict):
-                    if "session_id" in event_data:
-                        tracked_session_id = str(event_data["session_id"])
-                        state.current_session_id = tracked_session_id
-                    elif event_data.get("type") == "session_started" and "id" in event_data:
-                        tracked_session_id = str(event_data["id"])
+                    sid = (
+                        event_data.get("thread_id")
+                        or event_data.get("session_id")
+                        or (event_data.get("id") if event_data.get("type") in ("session_started", "thread.started") else None)
+                    )
+                    if sid:
+                        tracked_session_id = str(sid)
                         state.current_session_id = tracked_session_id
 
-                    # Extract assistant message contents
-                    if event_data.get("type") == "item_created":
+                    # Extract assistant message contents (supports item.completed, item_created, agent_message)
+                    ev_type = event_data.get("type", "")
+                    if ev_type in ("item.completed", "item_created", "item_completed"):
                         item = event_data.get("item", {})
-                        if item.get("type") == "message":
-                            messages.append(item.get("content", ""))
+                        if isinstance(item, dict):
+                            item_type = item.get("type", "")
+                            if item_type in ("agent_message", "message"):
+                                content = item.get("text") or item.get("content") or ""
+                                if content:
+                                    messages.append(content)
 
                     # Stream text delta back to the MCP caller
-                    if ctx and event_data.get("type") == "item_delta":
-                        delta_text = event_data.get("delta", {}).get("text", "")
+                    if ctx and ev_type in ("item_delta", "item.delta"):
+                        delta_text = (
+                            event_data.get("delta", {}).get("text", "")
+                            if isinstance(event_data.get("delta"), dict)
+                            else ""
+                        )
                         if delta_text:
                             await ctx.info(delta_text)
             except json.JSONDecodeError:
@@ -304,7 +332,18 @@ async def run_codex_process(
     finally:
         await state.set_active_process(None, tracked_session_id)
 
-    stderr_text = stderr_data.decode("utf-8", errors="replace").strip() if stderr_data else ""
+    # Clean up harmless informational stderr lines from Codex CLI
+    filtered_stderr = []
+    if stderr_data:
+        raw_stderr = stderr_data.decode("utf-8", errors="replace").strip()
+        for line in raw_stderr.splitlines():
+            line_s = line.strip()
+            # Ignore non-error CLI status messages
+            if line_s == "Reading additional input from stdin...":
+                continue
+            if line_s:
+                filtered_stderr.append(line_s)
+    stderr_text = "\n".join(filtered_stderr).strip() if filtered_stderr else None
 
     return {
         "session_id": tracked_session_id,
@@ -314,7 +353,7 @@ async def run_codex_process(
         "returncode": proc.returncode,
         "success": proc.returncode == 0,
         "output": "\n".join([m for m in messages if m]).strip(),
-        "stderr": stderr_text if stderr_text else None,
+        "stderr": stderr_text,
         "events_count": len(events),
     }
 
@@ -348,17 +387,19 @@ async def codex_configure(
     profile: Optional[str] = None,
     workdir: Optional[str] = None,
     model: Optional[str] = None,
+    proxy_url: Optional[str] = None,
     config_overrides: Optional[list[str]] = None,
     reset_session_id: bool = False,
     extra_env: Optional[Union[dict[str, str], str]] = None,
 ) -> dict[str, Any]:
-    """Configure Codex settings and environment variables into memory."""
+    """Configure Codex settings, proxy URL, and environment variables into memory."""
     new_session_id = None if reset_session_id else state.current_session_id
     await state.update_config(
         cli_command=cli_command,
         profile=profile,
         workdir=workdir,
         model=model,
+        proxy_url=proxy_url,
         config_overrides=config_overrides,
         extra_env=extra_env,
         session_id=new_session_id,
@@ -380,6 +421,7 @@ async def codex_start(
     profile: Optional[str] = None,
     workdir: Optional[str] = None,
     model: Optional[str] = None,
+    proxy_url: Optional[str] = None,
     config_overrides: Optional[list[str]] = None,
     bypass_sandbox: bool = True,
     extra_env: Optional[Union[dict[str, str], str]] = None,
@@ -392,6 +434,7 @@ async def codex_start(
         profile=profile,
         workdir=workdir,
         model=model,
+        proxy_url=proxy_url,
         config_overrides=config_overrides,
         extra_env=extra_env,
         session_id="",
@@ -503,6 +546,7 @@ async def setup_run(proxy_url: str, port: int) -> str:
         raise ValueError("SLURM_JOB_NAME environment variable is not set.")
 
     if job_id is not None:
+        state.proxy_url = proxy_url
         hostname, ip_address = get_hostname_and_ip_address()
         mcp_url = f"http://{ip_address}:{port}/mcp"
         lqcd_logger.info(
