@@ -17,6 +17,10 @@ from rich.prompt import Prompt
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 import platform
+from client_util import load_client_env
+
+# Automatically load .client_env or .client
+load_client_env()
 
 console = Console()
 
@@ -678,6 +682,49 @@ async def verify_local_account(proxy_url: str, token: str, insecure: bool) -> bo
         return False
 
 
+async def verify_github_tools(
+    proxy_url: str,
+    token: str,
+    insecure: bool,
+    repo: str = "FemtoMind/jlab-lqcd-mcp-proxy",
+) -> bool:
+    """Run verification of GitHub MCP tools on the proxy."""
+    console.print(f"\n[bold blue]Testing GitHub MCP tools on proxy ({repo})...[/bold blue]")
+    try:
+        from client_util import LQCDMCPClient
+        if token:
+            os.environ["LQCDMCP_TOKEN"] = token
+        if insecure:
+            os.environ["SERVER_SELF_SIGNED_CERT"] = "true"
+
+        client = LQCDMCPClient(proxy_url)
+        await client.connect_to_proxy()
+        report = await client.run_github_test_suite(repo=repo, test_write=False)
+        all_pass = all(res.get("status") == "PASS" for res in report.get("tests", {}).values())
+
+        if all_pass:
+            console.print(f"[bold green]✅ All GitHub MCP tests passed on {repo}![/bold green]")
+        else:
+            console.print(f"[bold yellow]⚠️  Some GitHub tests did not pass. Check report details below.[/bold yellow]")
+
+        for name, res in report.get("tests", {}).items():
+            icon = "✅" if res.get("status") == "PASS" else "❌"
+            lat = f"({res.get('latency_s', 0)}s)" if "latency_s" in res else ""
+            console.print(f"  {icon} [bold]{name}[/bold]: {res.get('status')} {lat}")
+            if res.get("error"):
+                console.print(f"     [red]{res.get('error')}[/red]")
+            elif res.get("items_count") is not None:
+                console.print(f"     [dim]Items: {res.get('items_count')}[/dim]")
+            elif res.get("matches_count") is not None:
+                console.print(f"     [dim]Matches: {res.get('matches_count')}[/dim]")
+
+        await client.close()
+        return all_pass
+    except Exception as e:
+        console.print(f"[bold red]❌ Failed to run GitHub tool tests:[/bold red] {e}")
+        return False
+
+
 async def main():
     parser = argparse.ArgumentParser(
         description="Authenticate and configure VS Code / MCP clients."
@@ -723,7 +770,27 @@ async def main():
         default="",
         help="Directly use a copied authentication token instead of logging in",
     )
+    parser.add_argument(
+        "--client-file",
+        type=str,
+        default="",
+        help="Path to .client or .client_env file to load credentials from",
+    )
+    parser.add_argument(
+        "--test-github",
+        action="store_true",
+        help="Test GitHub MCP tools after authentication verification",
+    )
+    parser.add_argument(
+        "--repo",
+        type=str,
+        default="FemtoMind/jlab-lqcd-mcp-proxy",
+        help="Target GitHub repository to test (default: FemtoMind/jlab-lqcd-mcp-proxy)",
+    )
     args = parser.parse_args()
+
+    if args.client_file:
+        load_client_env(filename=args.client_file)
 
     proxy_url = args.proxy_url
     if not proxy_url:
@@ -839,6 +906,9 @@ async def main():
             "\n[bold red]❌ Authentication aborted: Local account mapping could not be verified. MCP configuration was NOT updated.[/bold red]\n"
         )
         sys.exit(1)
+
+    if args.test_github:
+        await verify_github_tools(proxy_url, token, args.insecure, args.repo)
 
     update_mcp_json(proxy_url, token, args.transport, args.extra_config)
 

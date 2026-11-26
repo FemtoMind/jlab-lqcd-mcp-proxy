@@ -5,9 +5,11 @@ import pwd
 import httpx
 import asyncio
 import json
+import time
 from datetime import timedelta
 from contextlib import AsyncExitStack
 from typing import Any
+from dotenv import load_dotenv
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from openai import OpenAI
@@ -18,6 +20,113 @@ from common_data import SlurmMcpServer
 from common_data import FullSystemResource
 from common_data import UserComputingAccounts
 from lqcd_logger import lqcd_logger
+
+
+def load_client_env(search_paths: list[str] | None = None, filename: str | None = None) -> bool:
+    """Load client environment variables from .client_env or .client file."""
+    explicit = filename or os.getenv("LQCDMCP_CLIENT_ENV") or os.getenv("CLIENT_ENV")
+    candidates = []
+    if explicit:
+        candidates.append(os.path.abspath(explicit))
+
+    dirs = search_paths or [
+        os.getcwd(),
+        os.path.dirname(os.path.abspath(__file__)),
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        os.path.expanduser("~"),
+    ]
+    for d in dirs:
+        for fname in [".client_env", ".client"]:
+            candidates.append(os.path.join(d, fname))
+
+    for path in candidates:
+        if os.path.isfile(path):
+            load_dotenv(path, override=True)
+            lqcd_logger.info(f"Loaded client environment from {path}")
+            return True
+    return False
+
+
+# Automatically load client environment on import
+load_client_env()
+
+
+def get_cache_file_path() -> str:
+    return os.path.expanduser("~/.lqcd_token_cache.json")
+
+
+def load_token_cache() -> dict:
+    path = get_cache_file_path()
+    if os.path.exists(path):
+        try:
+            with open(path, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_token_cache(cache: dict):
+    path = get_cache_file_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(cache, f, indent=4)
+        os.chmod(path, 0o600)  # Keep it private
+    except Exception:
+        pass
+
+
+def get_cached_token_info(token: str) -> dict | None:
+    import hashlib
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache = load_token_cache()
+    return cache.get(token_hash)
+
+
+def cache_token_info(token: str, info: dict):
+    import hashlib
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache = load_token_cache()
+    now = time.time()
+    cleaned = {k: v for k, v in cache.items() if v.get("exp", 0) == 0 or v.get("exp", 0) > now}
+    info["token"] = token
+    cleaned[token_hash] = info
+    save_token_cache(cleaned)
+
+
+def find_valid_cached_token(min_remaining_seconds: int = 300) -> tuple[str | None, dict | None]:
+    now = time.time()
+
+    # 1. Check ~/.globus/auth_tokens.json
+    globus_token_path = os.path.expanduser("~/.globus/auth_tokens.json")
+    if os.path.exists(globus_token_path):
+        try:
+            with open(globus_token_path, "r") as f:
+                data = json.load(f)
+            tokens = data if isinstance(data, list) else data.get("other_tokens", [])
+            for tok in tokens:
+                exp = tok.get("expires_at_seconds") or tok.get("exp")
+                if exp and (exp - now) >= min_remaining_seconds:
+                    tok_copy = dict(tok)
+                    tok_copy["source"] = "~/.globus/auth_tokens.json"
+                    tok_copy["exp"] = exp
+                    return tok.get("access_token"), tok_copy
+        except Exception:
+            pass
+
+    # 2. Check ~/.lqcd_token_cache.json
+    cache = load_token_cache()
+    for entry in cache.values():
+        token = entry.get("token")
+        exp = entry.get("exp", 0)
+        if token and (exp == 0 or (exp - now) >= min_remaining_seconds):
+            entry_copy = dict(entry)
+            entry_copy["source"] = "~/.lqcd_token_cache.json"
+            return token, entry_copy
+
+    return None, None
+
 
 
 # Get process owner
@@ -182,9 +291,12 @@ class LQCDMCPClient:
         def client(self) -> Client | None:
             return self.client_handle
 
-    def __init__(self, proxy_url: str):
-        self.proxy_url = proxy_url
-        self.proxy_mcp_url = proxy_url + "/jlab"
+    def __init__(self, proxy_url: str | None = None):
+        load_client_env()
+
+        raw_url = proxy_url or os.getenv("LQCD_PROXY_URL") or os.getenv("PROXY_URL") or "https://localhost:8000"
+        self.proxy_url = raw_url.rstrip("/")
+        self.proxy_mcp_url = self.proxy_url + "/jlab"
         self.proxy_client: Client | None = None
         self.backend_clients: dict[str, LQCDMCPClient.BackendClient] = {}
         self.slurm_mcp_servers: dict[str, SlurmMcpServer] = {}
@@ -193,6 +305,13 @@ class LQCDMCPClient:
         self._server_self_signed_cert = False
         self._trust_client = False
         self._https_connect = self.proxy_url.startswith("https://")
+
+        # GitHub PAT
+        self.github_token = (
+            os.getenv("GITHUB_TOKEN")
+            or os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
+            or ""
+        )
 
         # set up run environment
         self.jlab_run = False
@@ -204,11 +323,14 @@ class LQCDMCPClient:
         self.debug = os.getenv("DEBUG", "false").lower() == "true"
 
         # check whether server use self-signed cert
-        self._server_self_signed_cert = (
-            os.getenv("SERVER_SELF_SIGNED_CERT", "false").lower() == "true"
-        )
+        env_cert = os.getenv("SERVER_SELF_SIGNED_CERT")
+        if env_cert is not None:
+            self._server_self_signed_cert = env_cert.lower() == "true"
+        elif self._https_connect and ("localhost" in self.proxy_url or "127.0.0.1" in self.proxy_url or "jlab.org" in self.proxy_url):
+            self._server_self_signed_cert = True
+
         lqcd_logger.info(
-            "Server is using self-signed cert: {}".format(self._server_self_signed_cert)
+            f"Server is using self-signed cert: {self._server_self_signed_cert}"
         )
 
         # If my server is using self-signed cert, I need to set verify=False
@@ -218,9 +340,13 @@ class LQCDMCPClient:
         else:
             http_client = httpx.Client()
 
-        if self.jlab_run == False:
+        # Initialize LLM client safely without crashing if API key is not yet set
+        self.openai: OpenAI | None = None
+        self.llm_model: str = ""
+        if not self.jlab_run:
             lqcd_logger.info("MCP Application is running in an open environment.")
             gemini_key = os.getenv("GEMINI_API_KEY")
+            openrouter_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENROUTER_API_KEY_JLAB")
             if gemini_key:
                 lqcd_logger.info("Using Google Gemini API endpoint directly.")
                 self.openai = OpenAI(
@@ -229,22 +355,28 @@ class LQCDMCPClient:
                     http_client=http_client,
                 )
                 self.llm_model = os.getenv("GEMINI_LLM_MODEL") or "gemini-2.5-flash"
-            else:
+            elif openrouter_key:
                 lqcd_logger.info("Using OpenRouter API endpoint.")
                 self.openai = OpenAI(
                     base_url="https://openrouter.ai/api/v1",
-                    api_key=os.getenv("OPENROUTER_API_KEY"),
+                    api_key=openrouter_key,
                     http_client=http_client,
                 )
                 self.llm_model = os.getenv("OPENROUTER_LLM_MODEL") or os.getenv("LLM_MODEL") or "google/gemini-2.5-flash"
+            else:
+                lqcd_logger.info("No external LLM API key detected (MCP tools only mode).")
         else:
             lqcd_logger.info("MCP Application is running inside Jlab.")
-            self.openai = OpenAI(
-                base_url="https://llm-vm1.jlab.org/api/v1/",
-                api_key=os.getenv("JLAB_LLM_KEY"),
-                http_client=http_client,
-            )
-            self.llm_model = os.getenv("JLAB_LLM_MODEL") or ""
+            jlab_key = os.getenv("JLAB_LLM_KEY")
+            if jlab_key:
+                self.openai = OpenAI(
+                    base_url="https://llm-vm1.jlab.org/api/v1/",
+                    api_key=jlab_key,
+                    http_client=http_client,
+                )
+                self.llm_model = os.getenv("JLAB_LLM_MODEL") or ""
+            else:
+                lqcd_logger.info("No JLab LLM key detected (MCP tools only mode).")
 
         # Check if no authentication is needed
         self._trust_client = os.getenv("TRUST_CLIENT", "false").lower() == "true"
@@ -326,6 +458,10 @@ class LQCDMCPClient:
                     )
                     if "access_token" in target_data:
                         print("✅ Login Successful!")
+                        cache_token_info(
+                            target_data["access_token"],
+                            {"source": "auth_code_exchange", "time": time.time(), "exp": target_data.get("expires_in", 0) + time.time() if "expires_in" in target_data else 0},
+                        )
                         return target_data["access_token"]
                     else:
                         print(f"Authentication failed: {poll_data}")
@@ -359,6 +495,10 @@ class LQCDMCPClient:
                     )
                     if "access_token" in target_data:
                         print("✅ Login Successful!")
+                        cache_token_info(
+                            target_data["access_token"],
+                            {"source": "device_code_poll", "time": time.time(), "exp": target_data.get("expires_in", 0) + time.time() if "expires_in" in target_data else 0},
+                        )
                         return target_data["access_token"]
 
                     # GitHub sends 'authorization_pending' while user is busy
@@ -405,6 +545,19 @@ class LQCDMCPClient:
 
         return user_info
 
+    # Launch dashboard for a slurm job
+    async def launch_slurm_dashboard(self) -> str:
+        """Launch dashboard for a slurm job. Returns url to the dashboard."""
+        if self.proxy_client is None:
+            raise Exception("MCP client not initialized")
+
+        tool_name = "slurm_dashboard"
+        tool_args = {}
+
+        result = await self.proxy_client.call_tool(tool_name, tool_args)
+
+        return result.data
+
     # connect to proxy server
     async def connect_to_proxy(self, elicitation_handler=None):
         """Connect to proxy server and authenticate the client."""
@@ -413,7 +566,14 @@ class LQCDMCPClient:
         # This token comes from some place like "my.american-science-cloud.org"
         access_token = os.getenv("LQCDMCP_TOKEN", None)
         if not access_token and self._trust_client == False:
-            access_token = await self.__login()
+            # Check for a valid cached token first before triggering interactive login
+            cached_token, meta = find_valid_cached_token(min_remaining_seconds=120)
+            if cached_token:
+                src = meta.get("source", "cache") if meta else "cache"
+                lqcd_logger.info(f"Reusing valid cached token from {src}")
+                access_token = cached_token
+            else:
+                access_token = await self.__login()
 
             # check token
             if access_token is None:
@@ -808,6 +968,10 @@ class LQCDMCPClient:
         return self.proxy_mcp_url
 
     async def get_openai_client(self) -> OpenAI:
+        if self.openai is None:
+            raise RuntimeError(
+                "OpenAI LLM client is not configured. Please set OPENROUTER_API_KEY, GEMINI_API_KEY, or JLAB_LLM_KEY in your environment or .client file."
+            )
         return self.openai
 
     async def get_llm_model(self) -> str:
@@ -818,3 +982,344 @@ class LQCDMCPClient:
 
     async def do_debug(self) -> bool:
         return self.debug
+
+    # =========================================================================
+    # Proxy Tool Helpers (GitHub REST API & Web Tools)
+    # =========================================================================
+
+    @staticmethod
+    def _unwrap_tool_result(result: Any) -> Any:
+        """Helper to extract structured data or parsed json from CallToolResult."""
+        if hasattr(result, "content") and result.content:
+            first = result.content[0]
+            if isinstance(first, TextContent):
+                text = first.text.strip()
+                if (text.startswith("{") and text.endswith("}")) or (
+                    text.startswith("[") and text.endswith("]")
+                ):
+                    try:
+                        return json.loads(text)
+                    except Exception:
+                        return text
+                return text
+        if hasattr(result, "data") and result.data is not None:
+            return result.data
+        if hasattr(result, "structured_content") and result.structured_content is not None:
+            return result.structured_content
+        return result
+
+    async def call_proxy_tool(
+        self, tool_name: str, tool_args: dict | None = None, timeout: int = 30
+    ) -> Any:
+        """Call a tool directly on the connected Proxy MCP server."""
+        if self.proxy_client is None:
+            raise RuntimeError("Proxy client is not initialized or connected.")
+        args = tool_args or {}
+        lqcd_logger.debug(f"Calling proxy tool '{tool_name}' with args: {args}")
+        result = await self.proxy_client.call_tool(tool_name, args, timeout=timeout)
+        return self._unwrap_tool_result(result)
+
+    async def github_get_file(
+        self,
+        repo: str,
+        path: str = "",
+        ref: str | None = None,
+        token: str | None = None,
+    ) -> Any:
+        """Fetch file contents or directory listing from a GitHub repository."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {"repo": repo, "path": path}
+        if ref:
+            args["ref"] = ref
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_get_file", args)
+
+    async def github_search_code(
+        self,
+        query: str,
+        repo: str | None = None,
+        max_results: int = 5,
+        token: str | None = None,
+    ) -> Any:
+        """Search code in a repository or across GitHub."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {"query": query, "max_results": max_results}
+        if repo:
+            args["repo"] = repo
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_search_code", args)
+
+    async def github_commit_file(
+        self,
+        repo: str,
+        path: str,
+        content: str,
+        commit_message: str,
+        branch: str = "main",
+        sha: str | None = None,
+        token: str | None = None,
+    ) -> Any:
+        """Create or update a file in a GitHub repository."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {
+            "repo": repo,
+            "path": path,
+            "content": content,
+            "commit_message": commit_message,
+            "branch": branch,
+        }
+        if sha:
+            args["sha"] = sha
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_commit_file", args)
+
+    async def github_create_pr(
+        self,
+        repo: str,
+        title: str,
+        head: str,
+        base: str = "main",
+        body: str = "",
+        token: str | None = None,
+    ) -> Any:
+        """Create a pull request on GitHub."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {
+            "repo": repo,
+            "title": title,
+            "head": head,
+            "base": base,
+            "body": body,
+        }
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_create_pr", args)
+
+    async def github_merge_pr(
+        self,
+        repo: str,
+        pull_number: int,
+        commit_title: str | None = None,
+        merge_method: str = "merge",
+        token: str | None = None,
+    ) -> Any:
+        """Merge an open pull request on GitHub."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {
+            "repo": repo,
+            "pull_number": pull_number,
+            "merge_method": merge_method,
+        }
+        if commit_title:
+            args["commit_title"] = commit_title
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_merge_pr", args)
+
+    async def github_create_branch(
+        self,
+        repo: str,
+        new_branch: str,
+        from_branch: str = "main",
+        token: str | None = None,
+    ) -> Any:
+        """Create a new branch in a GitHub repository."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {
+            "repo": repo,
+            "new_branch": new_branch,
+            "from_branch": from_branch,
+        }
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_create_branch", args)
+
+    async def github_delete_branch(
+        self,
+        repo: str,
+        branch: str,
+        token: str | None = None,
+    ) -> Any:
+        """Delete a branch in a GitHub repository."""
+        tok = token or self.github_token or None
+        args: dict[str, Any] = {"repo": repo, "branch": branch}
+        if tok:
+            args["token"] = tok
+        return await self.call_proxy_tool("github_delete_branch", args)
+
+    async def web_search(self, query: str, max_results: int = 5) -> Any:
+        """Search the web using DuckDuckGo via the proxy MCP tool."""
+        return await self.call_proxy_tool("web_search", {"query": query, "max_results": max_results})
+
+    async def web_fetch(self, url: str, max_length: int = 50000) -> Any:
+        """Fetch and extract web page content via the proxy MCP tool."""
+        return await self.call_proxy_tool("web_fetch", {"url": url, "max_length": max_length})
+
+    async def run_github_test_suite(
+        self,
+        repo: str = "FemtoMind/jlab-lqcd-mcp-proxy",
+        token: str | None = None,
+        test_write: bool = False,
+        base_branch: str = "main",
+    ) -> dict[str, Any]:
+        """
+        Extensive test suite for all GitHub MCP tools.
+        Performs read tests (get file, list dir, search code) and optionally
+        write tests on an isolated test branch (create branch, commit, PR, delete branch).
+        """
+        tok = token or self.github_token or None
+        report: dict[str, Any] = {
+            "repo": repo,
+            "token_configured": bool(tok),
+            "test_write_enabled": test_write,
+            "tests": {},
+        }
+
+        # Test 1: List directory (repo root)
+        try:
+            t0 = time.time()
+            res_dir: Any = await self.github_get_file(repo=repo, path="", token=tok)
+            dt = round(time.time() - t0, 3)
+            if isinstance(res_dir, dict) and "error" in res_dir:
+                report["tests"]["list_root_dir"] = {"status": "FAIL", "latency_s": dt, "error": res_dir["error"]}
+            elif isinstance(res_dir, dict):
+                items = res_dir.get("items", [])
+                report["tests"]["list_root_dir"] = {"status": "PASS", "latency_s": dt, "items_count": len(items)}
+            elif isinstance(res_dir, list):
+                report["tests"]["list_root_dir"] = {"status": "PASS", "latency_s": dt, "items_count": len(res_dir)}
+            else:
+                report["tests"]["list_root_dir"] = {"status": "PASS", "latency_s": dt}
+        except Exception as e:
+            report["tests"]["list_root_dir"] = {"status": "FAIL", "error": str(e)}
+
+        # Test 2: Read specific file (README.md)
+        try:
+            t0 = time.time()
+            res_file: Any = await self.github_get_file(repo=repo, path="README.md", token=tok)
+            dt = round(time.time() - t0, 3)
+            if isinstance(res_file, dict) and "error" in res_file:
+                report["tests"]["read_readme_file"] = {"status": "FAIL", "latency_s": dt, "error": res_file["error"]}
+            elif isinstance(res_file, dict):
+                report["tests"]["read_readme_file"] = {
+                    "status": "PASS",
+                    "latency_s": dt,
+                    "sha": res_file.get("sha"),
+                    "size": res_file.get("size"),
+                }
+            else:
+                report["tests"]["read_readme_file"] = {"status": "PASS", "latency_s": dt}
+        except Exception as e:
+            report["tests"]["read_readme_file"] = {"status": "FAIL", "error": str(e)}
+
+        # Test 3: Search code
+        try:
+            t0 = time.time()
+            res_search: Any = await self.github_search_code(query="FastMCP", repo=repo, max_results=5, token=tok)
+            dt = round(time.time() - t0, 3)
+            if isinstance(res_search, list):
+                if len(res_search) > 0 and isinstance(res_search[0], dict) and "error" in res_search[0]:
+                    report["tests"]["search_code"] = {"status": "FAIL", "latency_s": dt, "error": res_search[0]["error"]}
+                else:
+                    report["tests"]["search_code"] = {"status": "PASS", "latency_s": dt, "matches_count": len(res_search)}
+            elif isinstance(res_search, dict) and "error" in res_search:
+                report["tests"]["search_code"] = {"status": "FAIL", "latency_s": dt, "error": res_search["error"]}
+            else:
+                report["tests"]["search_code"] = {"status": "PASS", "latency_s": dt, "matches_count": 0}
+        except Exception as e:
+            report["tests"]["search_code"] = {"status": "FAIL", "error": str(e)}
+
+        # Test 4: Write operations (Branch -> Commit -> PR -> Clean up) if requested
+        if test_write:
+            test_ts = int(time.time())
+            test_branch = f"test/mcp-suite-{test_ts}"
+            test_file_path = f"test_artifacts/test_run_{test_ts}.txt"
+            test_content = f"LQCD MCP Client Automated Test Run at {time.ctime()}\nBranch: {test_branch}\n"
+
+            # 4a. Create test branch
+            try:
+                t0 = time.time()
+                res_br: Any = await self.github_create_branch(repo=repo, new_branch=test_branch, from_branch=base_branch, token=tok)
+                dt = round(time.time() - t0, 3)
+                if isinstance(res_br, dict) and "error" in res_br:
+                    report["tests"]["create_test_branch"] = {"status": "FAIL", "latency_s": dt, "error": res_br["error"]}
+                else:
+                    report["tests"]["create_test_branch"] = {"status": "PASS", "latency_s": dt, "branch": test_branch}
+            except Exception as e:
+                report["tests"]["create_test_branch"] = {"status": "FAIL", "error": str(e)}
+
+            # 4b. Commit file on test branch
+            if report["tests"].get("create_test_branch", {}).get("status") == "PASS":
+                try:
+                    t0 = time.time()
+                    res_com: Any = await self.github_commit_file(
+                        repo=repo,
+                        path=test_file_path,
+                        content=test_content,
+                        commit_message=f"Test commit by LQCD MCP test suite ({test_ts})",
+                        branch=test_branch,
+                        token=tok,
+                    )
+                    dt = round(time.time() - t0, 3)
+                    if isinstance(res_com, dict) and "error" in res_com:
+                        report["tests"]["commit_file"] = {"status": "FAIL", "latency_s": dt, "error": res_com["error"]}
+                    elif isinstance(res_com, dict):
+                        report["tests"]["commit_file"] = {
+                            "status": "PASS",
+                            "latency_s": dt,
+                            "commit_sha": res_com.get("commit_sha"),
+                            "path": test_file_path,
+                        }
+                    else:
+                        report["tests"]["commit_file"] = {"status": "PASS", "latency_s": dt}
+                except Exception as e:
+                    report["tests"]["commit_file"] = {"status": "FAIL", "error": str(e)}
+
+                # 4c. Verify committed file
+                try:
+                    t0 = time.time()
+                    res_verify: Any = await self.github_get_file(repo=repo, path=test_file_path, ref=test_branch, token=tok)
+                    dt = round(time.time() - t0, 3)
+                    if isinstance(res_verify, dict) and "error" in res_verify:
+                        report["tests"]["verify_committed_file"] = {"status": "FAIL", "latency_s": dt, "error": res_verify["error"]}
+                    else:
+                        report["tests"]["verify_committed_file"] = {"status": "PASS", "latency_s": dt, "verified": True}
+                except Exception as e:
+                    report["tests"]["verify_committed_file"] = {"status": "FAIL", "error": str(e)}
+
+                # 4d. Create test Pull Request
+                try:
+                    t0 = time.time()
+                    res_pr: Any = await self.github_create_pr(
+                        repo=repo,
+                        title=f"[Automated Test] MCP Client Test PR ({test_ts})",
+                        head=test_branch,
+                        base=base_branch,
+                        body="This PR was automatically created by the LQCD MCP Client test suite to verify GitHub MCP tools.",
+                        token=tok,
+                    )
+                    dt = round(time.time() - t0, 3)
+                    if isinstance(res_pr, dict) and "error" in res_pr:
+                        report["tests"]["create_pull_request"] = {"status": "FAIL", "latency_s": dt, "error": res_pr["error"]}
+                    elif isinstance(res_pr, dict):
+                        report["tests"]["create_pull_request"] = {
+                            "status": "PASS",
+                            "latency_s": dt,
+                            "pr_number": res_pr.get("pr_number"),
+                            "html_url": res_pr.get("html_url"),
+                        }
+                    else:
+                        report["tests"]["create_pull_request"] = {"status": "PASS", "latency_s": dt}
+                except Exception as e:
+                    report["tests"]["create_pull_request"] = {"status": "FAIL", "error": str(e)}
+
+                # 4e. Clean up test branch
+                try:
+                    res_del: Any = await self.github_delete_branch(repo=repo, branch=test_branch, token=tok)
+                    report["tests"]["cleanup_test_branch"] = {"status": "PASS", "result": res_del}
+                except Exception as e:
+                    report["tests"]["cleanup_test_branch"] = {"status": "FAIL", "error": str(e)}
+
+        return report
