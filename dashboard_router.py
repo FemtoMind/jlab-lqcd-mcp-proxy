@@ -12,7 +12,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from lqcd_logger import lqcd_logger
-from dashboard_auth import get_dashboard_user, get_dashboard_auth_manager
+from dashboard_auth import get_dashboard_user, get_dashboard_auth_manager, security_bearer
+from fastapi.security import HTTPAuthorizationCredentials
+from fastapi import Security
 import common_data as cdata
 from session_manager import lqcd_session_manager
 
@@ -24,6 +26,17 @@ STATIC_INDEX_HTML_PATH = os.path.join(
 STATIC_GUIDE_HTML_PATH = os.path.join(
     os.path.dirname(__file__), "static", "slurm_dashboard", "guide.html"
 )
+
+
+async def get_optional_dashboard_user(
+    request: Request,
+    auth_credentials: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+) -> Optional[str]:
+    """Helper to return username if valid ticket/token is present, otherwise None without 401."""
+    try:
+        return await get_dashboard_user(request, auth_credentials)
+    except HTTPException:
+        return None
 
 
 async def get_user_slurm_project_details(user: str) -> dict[str, Any]:
@@ -252,6 +265,65 @@ async def list_dashboard_servers(
     except Exception as e:
         lqcd_logger.error(f"Error listing dashboard servers: {e}")
         return {"status": "error", "servers": [], "error": str(e)}
+
+
+@dashboard_router.get("/proxy-tools")
+async def get_proxy_server_tools(
+    current_user: Optional[str] = Depends(get_optional_dashboard_user),
+) -> dict[str, Any]:
+    """
+    Introspect all tools hosted directly on the central LQCD MCP Proxy Server (/jlab/).
+    Returns names, descriptions, tags, and parameters for each tool.
+    """
+    try:
+        from slurm_mcp_server import slurm_mcp
+
+        tools = await slurm_mcp.list_tools()
+        tools_list = []
+        for t in tools:
+            tool_name = getattr(t, "name", "")
+            tool_desc = (
+                getattr(t, "description", None)
+                or (t.get("description") if isinstance(t, dict) else None)
+                or "No description provided."
+            )
+            tool_tags = list(getattr(t, "tags", []) or [])
+
+            params = (
+                getattr(t, "inputSchema", None)
+                or getattr(t, "input_schema", None)
+                or getattr(t, "parameters", None)
+            )
+            if hasattr(params, "model_dump"):
+                if params is not None:
+                    params = params.model_dump()
+            elif hasattr(params, "dict"):
+                if params is not None:
+                    params = params.dict()
+
+            tools_list.append({
+                "name": str(tool_name),
+                "description": str(tool_desc),
+                "tags": tool_tags,
+                "parameters": params or {},
+            })
+
+        # Sort alphabetically by tool name
+        tools_list.sort(key=lambda x: x["name"])
+
+        return {
+            "status": "success",
+            "tool_count": len(tools_list),
+            "tools": tools_list,
+        }
+    except Exception as e:
+        lqcd_logger.error(f"Error introspecting proxy server tools: {e}")
+        return {
+            "status": "error",
+            "message": f"Could not fetch proxy tools: {str(e)}",
+            "tool_count": 0,
+            "tools": [],
+        }
 
 
 @dashboard_router.get("/servers/{mcp_name}/tools")

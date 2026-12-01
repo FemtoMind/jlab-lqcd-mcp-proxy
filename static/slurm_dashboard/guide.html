@@ -541,6 +541,8 @@
       <a href="#decision" class="sidebar-link">⚖️ Which Option to Choose</a>
       <a href="#option1" class="sidebar-link">🖥️ Option 1: Web Dashboard</a>
       <a href="#option2" class="sidebar-link">🌐 Option 2: Multi-Site CLI</a>
+      <a href="#codex-mcp" class="sidebar-link">🤖 Launch Codex MCP Server</a>
+      <a href="#proxy-tools" class="sidebar-link">🛠️ Proxy Server Tools</a>
       <a href="#clients" class="sidebar-link">🔌 VS Code & Claude Setup</a>
       <a href="#troubleshooting" class="sidebar-link">🛠️ Troubleshooting</a>
     </aside>
@@ -585,6 +587,12 @@
                 <td><span class="badge-option badge-multisite">Multi-Site (JLab, NERSC, ALCF)</span></td>
                 <td><strong><code>get_globus_token.sh</code></strong></td>
                 <td>CLI Globus Auth token generator with unified IRI API scopes & Globus Transfer permissions across DOE sites.</td>
+              </tr>
+              <tr>
+                <td><strong>Codex AI</strong></td>
+                <td><span class="badge-option badge-jlab">Slurm Compute Node</span></td>
+                <td><strong><code>codex_mcp_server.py</code></strong></td>
+                <td>Runs OpenAI Codex CLI via JLab LiteLLM (<code>api.delphi.jlab.org</code>), with bridged DuckDuckGo web search & GitHub tools.</td>
               </tr>
             </tbody>
           </table>
@@ -780,6 +788,212 @@ curl -X POST http://&lt;jlab-iri-host&gt;:8000/api/v2/compute/jobs \
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- Launch Codex MCP Server with LiteLLM -->
+      <section id="codex-mcp" class="section-card">
+        <h3>
+          <span>🤖 Launch Codex MCP Server (LiteLLM & JLab Models)</span>
+          <span class="badge-option badge-jlab">Slurm Compute Node</span>
+        </h3>
+        
+        <p style="color: var(--text-muted);">
+          The <strong>Codex MCP Server</strong> (<code>codex_mcp_server.py</code>) wraps the OpenAI Codex CLI (<code>lite codex</code> or <code>codex</code>) inside a stateful FastMCP server running on an allocated Slurm compute node. By routing inference through Jefferson Lab's internal <strong>LiteLLM Proxy</strong> (<code>https://api.delphi.jlab.org</code>), Codex can query local JLab-hosted LLMs or approved external models without exposing secrets, while leveraging the central proxy for bridged DuckDuckGo web search and GitHub REST operations.
+        </p>
+
+        <div class="steps-list">
+          <div class="step-item">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <div class="step-title">Environment Setup (Codex CLI & LiteLLM)</div>
+              <p style="color: var(--text-muted); font-size: 0.875rem;">
+                Ensure Node.js, the OpenAI Codex CLI, and the LiteLLM CLI are installed in your user environment on the cluster or container:
+              </p>
+              <div class="code-wrapper">
+                <div class="code-header">
+                  <span>Installation Commands</span>
+                  <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                </div>
+                <pre><code># 1. Install Node.js (via NVM or module)
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
+\. "$HOME/.nvm/nvm.sh" && nvm install 22
+
+# 2. Install OpenAI Codex CLI globally
+npm install -g @openai/codex
+
+# 3. Install LiteLLM CLI via uv or pip
+uv tool install 'litellm[cli]'</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <div class="step-title">Configure JLab LiteLLM Endpoint</div>
+              <p style="color: var(--text-muted); font-size: 0.875rem;">
+                Jefferson Lab hosts a dedicated LiteLLM proxy at <code>https://api.delphi.jlab.org</code>. Set the proxy URL and verify which models your API key has permission to access:
+              </p>
+              <div class="code-wrapper">
+                <div class="code-header">
+                  <span>LiteLLM Configuration</span>
+                  <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                </div>
+                <pre><code># Point to JLab LiteLLM proxy
+export LITELLM_PROXY_URL="https://api.delphi.jlab.org"
+export LITELLM_PROXY_API_KEY="sk-..."  # Your JLab LiteLLM key
+
+# Check accessible models
+lite models list
+
+# Run interactive Codex session directly using LiteLLM
+lite codex</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <div class="step-title">Launch Codex MCP Server via Slurm Batch Job</div>
+              <p style="color: var(--text-muted); font-size: 0.875rem;">
+                Submit <code>codex_mcp_server.py</code> to a Slurm compute node via the Web Dashboard (<strong>➕ Launch Slurm MCP Server</strong>) or via command-line <code>sbatch</code>:
+              </p>
+              <div class="code-wrapper">
+                <div class="code-header">
+                  <span>Slurm Batch Script (launch_codex.slurm)</span>
+                  <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                </div>
+                <pre><code>#!/bin/bash
+#SBATCH --job-name=codex_mcp
+#SBATCH --partition=debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32GB
+#SBATCH --time=04:00:00
+
+# Set LiteLLM proxy URL for JLab
+export LITELLM_PROXY_URL="https://api.delphi.jlab.org"
+
+# Launch the Codex MCP server on the assigned compute node
+# It will register its callback URL with the central proxy automatically
+python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
+  --proxy-url "https://&lt;mcp-proxy-host&gt;:8000" \
+  --cli-command "lite codex" \
+  --listen-port 8200</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">
+                💡 <em>Security Note:</em> Do not hardcode sensitive API keys or GitHub tokens in your <code>sbatch</code> script. Set them dynamically at runtime via <code>codex_configure</code> so they never touch disk or process tables.
+              </p>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <div class="step-title">Dynamic Runtime Configuration (Zero Secret Exposure)</div>
+              <p style="color: var(--text-muted); font-size: 0.875rem;">
+                Once the job is running on a Slurm node, invoke the <code>codex_configure</code> tool from the Web Dashboard or your MCP client to pass your credentials safely in memory:
+              </p>
+              <div class="code-wrapper">
+                <div class="code-header">
+                  <span>codex_configure Tool Parameters</span>
+                  <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                </div>
+                <pre><code>{
+  "cli_command": "lite codex",
+  "workdir": "/path/to/my/project",
+  "extra_env": {
+    "LITELLM_PROXY_API_KEY": "sk-your-jlab-key",
+    "GITHUB_TOKEN": "ghp_your_pat_token"
+  }
+}</code></pre>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">
+                <code>extra_env</code> supports JSON dictionaries, strings, or <code>KEY=VALUE</code> multi-line pairs. All environment variables are kept in memory on the compute node.
+              </p>
+            </div>
+          </div>
+
+          <div class="step-item">
+            <div class="step-num">5</div>
+            <div class="step-body">
+              <div class="step-title">Bridged Web Search & GitHub Access on Compute Nodes</div>
+              <p style="color: var(--text-muted); font-size: 0.875rem;">
+                Slurm compute nodes are typically isolated and lack outbound internet access. The Codex MCP server bridges network requests back through the central MCP Proxy:
+              </p>
+              <div class="feature-grid">
+                <div class="feature-box">
+                  <div class="feature-box-title">🌐 DuckDuckGo Web Search</div>
+                  <div class="feature-box-desc">Codex can invoke <code>web_search</code> and <code>web_fetch</code> to look up documentation, weather, or APIs without compute-node internet.</div>
+                </div>
+                <div class="feature-box">
+                  <div class="feature-box-title">🐙 GitHub REST API Access</div>
+                  <div class="feature-box-desc">Codex can search repositories, read files, commit changes, and open Pull Requests via the proxy using your PAT.</div>
+                </div>
+                <div class="feature-box">
+                  <div class="feature-box-title">🔄 Multi-turn State Resumption</div>
+                  <div class="feature-box-desc">Call <code>codex_run</code> repeatedly with natural language instructions; Codex preserves conversational context across turns.</div>
+                </div>
+                <div class="feature-box">
+                  <div class="feature-box-title">🛑 Safe Cancellation</div>
+                  <div class="feature-box-desc">Runaway commands can be immediately halted using the <code>codex_cancel</code> tool from the dashboard.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Central MCP Proxy Server Tools Reference -->
+      <section id="proxy-tools" class="section-card">
+        <h3>
+          <span>🛠️ Central MCP Proxy Server Tools Reference</span>
+          <span class="badge-option badge-jlab">Available on /jlab/</span>
+        </h3>
+        <p style="color: var(--text-muted);">
+          In addition to tools hosted by individual Slurm worker nodes, the central LQCD MCP Proxy provides <strong>35+ built-in MCP tools</strong> accessible to any authenticated client or worker node connected to the <code>/jlab/</code> endpoint:
+        </p>
+
+        <div class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Tools</th>
+                <th>Description & Functionality</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>⚡ Slurm & Jobs</strong></td>
+                <td><code>launch_mcp_server_using_script</code><br><code>launch_mcp_server_using_remote_file</code><br><code>check_mcp_server_status</code><br><code>cancel_mcp_server_by_name</code><br><code>cancel_mcp_server_by_jobid</code><br><code>cancel_regular_slurm_job</code><br><code>get_server_output</code></td>
+                <td>Orchestrate, launch, inspect, and cancel interactive MCP servers and regular batch jobs across Slurm partitions.</td>
+              </tr>
+              <tr>
+                <td><strong>📊 Cluster & Resources</strong></td>
+                <td><code>get_user_slurm_accounts</code><br><code>number_of_idle_nodes</code><br><code>number_of_busy_nodes</code><br><code>partition_summary</code><br><code>all_connected_mcp_servers</code></td>
+                <td>Query available CPU/GPU nodes, active user project allocations, and partition limits in real time.</td>
+              </tr>
+              <tr>
+                <td><strong>🌐 Web Search</strong></td>
+                <td><code>web_search</code><br><code>web_fetch</code></td>
+                <td>Perform zero-dependency DuckDuckGo searches and scrape live web pages (weather, documentation, APIs).</td>
+              </tr>
+              <tr>
+                <td><strong>🐙 GitHub REST API</strong></td>
+                <td><code>github_get_file</code><br><code>github_search_code</code><br><code>github_commit_file</code><br><code>github_create_pr</code><br><code>github_merge_pr</code><br><code>github_create_branch</code><br><code>github_delete_branch</code></td>
+                <td>Read files, search codebases, create branches, commit edits, and open/merge Pull Requests using a GitHub Personal Access Token (PAT).</td>
+              </tr>
+              <tr>
+                <td><strong>🔒 Auth & Session</strong></td>
+                <td><code>validate_user</code><br><code>get_backend_url</code></td>
+                <td>Verify OIDC/Globus identities, map to local accounts, and resolve dynamic backend routing URLs.</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 

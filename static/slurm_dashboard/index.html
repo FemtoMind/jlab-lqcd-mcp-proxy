@@ -861,6 +861,9 @@
         <button class="tab-btn" id="main-tab-regular" onclick="switchMainTab('regular')" style="padding: 8px 18px; font-weight: 600;">
           📋 Regular Slurm Jobs
         </button>
+        <button class="tab-btn" id="main-tab-proxy-tools" onclick="switchMainTab('proxy-tools')" style="padding: 8px 18px; font-weight: 600;">
+          🛠️ MCP Proxy Tools
+        </button>
       </div>
       <div id="mcp-actions-bar">
         <button class="btn btn-primary" onclick="openLaunchModal()">
@@ -870,6 +873,11 @@
       <div id="regular-actions-bar" style="display: none;">
         <button class="btn btn-primary" onclick="openSubmitRegularModal()">
           🚀 Submit Regular Slurm Job
+        </button>
+      </div>
+      <div id="proxy-tools-actions-bar" style="display: none;">
+        <button class="btn btn-secondary" onclick="loadProxyTools()">
+          🔄 Refresh Tools
         </button>
       </div>
     </div>
@@ -958,6 +966,48 @@
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. Proxy Server Tools Section -->
+    <div id="section-proxy-tools" style="display: none;">
+      <div class="servers-section">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <h2 class="section-title" style="margin-bottom: 2px;">Central MCP Proxy Server Tools</h2>
+              <span class="badge" id="proxy-tools-count-badge" style="background: rgba(59, 130, 246, 0.15); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.3); font-size: 0.78rem; padding: 2px 8px;">
+                0 tools
+              </span>
+            </div>
+            <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
+              Tools hosted directly on the central LQCD MCP Proxy (<code>/jlab/</code>), accessible to all connected clients and worker compute nodes.
+            </p>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadProxyTools()">🔄 Refresh Tools</button>
+        </div>
+
+        <!-- Filter and Search Toolbar -->
+        <div class="control-bar" style="margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; background: rgba(255, 255, 255, 0.02); padding: 8px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-md);">
+          <div class="filter-tabs" id="proxy-tools-tag-filters" style="margin-bottom: 0;">
+            <button class="tab-btn active" id="tab-ptag-all" onclick="setProxyToolTagFilter('all')">All Tools</button>
+            <button class="tab-btn" id="tab-ptag-slurm" onclick="setProxyToolTagFilter('slurm')">⚡ Slurm & Jobs</button>
+            <button class="tab-btn" id="tab-ptag-github" onclick="setProxyToolTagFilter('github')">🐙 GitHub</button>
+            <button class="tab-btn" id="tab-ptag-web" onclick="setProxyToolTagFilter('web')">🌐 Web Search</button>
+            <button class="tab-btn" id="tab-ptag-auth" onclick="setProxyToolTagFilter('auth')">🔒 Auth</button>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center; flex-grow: 1; max-width: 360px;">
+            <input type="text" id="proxy-tools-search" class="form-control" placeholder="🔍 Search tool name or description..." style="padding: 6px 12px; font-size: 0.83rem;" oninput="filterProxyTools()">
+          </div>
+        </div>
+
+        <!-- Grid of Tool Cards -->
+        <div class="servers-grid" id="proxy-tools-grid" style="grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px;">
+          <div class="empty-state">
+            <div class="empty-state-icon">📡</div>
+            <h3>Loading proxy server tools...</h3>
+          </div>
         </div>
       </div>
     </div>
@@ -3229,13 +3279,23 @@ print("Codex Response:", response.choices[0].message)
       currentMainTab = tab;
       document.getElementById("main-tab-mcp").classList.toggle("active", tab === "mcp");
       document.getElementById("main-tab-regular").classList.toggle("active", tab === "regular");
+      const pTab = document.getElementById("main-tab-proxy-tools");
+      if (pTab) pTab.classList.toggle("active", tab === "proxy-tools");
+
       document.getElementById("section-mcp-servers").style.display = (tab === "mcp") ? "block" : "none";
       document.getElementById("section-regular-jobs").style.display = (tab === "regular") ? "block" : "none";
+      const pSec = document.getElementById("section-proxy-tools");
+      if (pSec) pSec.style.display = (tab === "proxy-tools") ? "block" : "none";
+
       document.getElementById("mcp-actions-bar").style.display = (tab === "mcp") ? "block" : "none";
       document.getElementById("regular-actions-bar").style.display = (tab === "regular") ? "block" : "none";
+      const pAct = document.getElementById("proxy-tools-actions-bar");
+      if (pAct) pAct.style.display = (tab === "proxy-tools") ? "block" : "none";
 
       if (tab === "regular") {
         loadRegularJobs();
+      } else if (tab === "proxy-tools") {
+        loadProxyTools();
       }
       resetActivityTimer();
     }
@@ -3626,6 +3686,175 @@ echo "Completed at $(date)"
       } catch (err) {
         document.getElementById("regular-log-content").textContent = `// Error fetching logs: ${err.message}`;
       }
+    }
+
+    // =========================================================================
+    // Central MCP Proxy Server Tools Logic
+    // =========================================================================
+    let allProxyTools = [];
+    let currentProxyToolTagFilter = "all";
+
+    async function loadProxyTools() {
+      const grid = document.getElementById("proxy-tools-grid");
+      if (!grid) return;
+      grid.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-icon">📡</div>
+          <h3>Introspecting central proxy tools...</h3>
+        </div>
+      `;
+
+      try {
+        const res = await fetch(`${API_BASE}/proxy-tools`, {
+          headers: getAuthHeaders()
+        });
+        const data = await res.json();
+        if (data.status === "success" && data.tools) {
+          allProxyTools = data.tools;
+          const countBadge = document.getElementById("proxy-tools-count-badge");
+          if (countBadge) countBadge.textContent = `${data.tool_count || allProxyTools.length} tools`;
+          renderProxyTools(allProxyTools);
+        } else {
+          grid.innerHTML = `
+            <div class="empty-state">
+              <div class="empty-state-icon">⚠️</div>
+              <h3>Failed to load proxy tools</h3>
+              <p style="color: var(--danger); font-size: 0.85rem; margin-top: 6px;">${escapeHtml(data.message || data.error || 'Unknown error')}</p>
+            </div>
+          `;
+        }
+      } catch (err) {
+        console.error("Error loading proxy tools:", err);
+        grid.innerHTML = `
+          <div class="empty-state">
+            <div class="empty-state-icon">❌</div>
+            <h3>Network Error</h3>
+            <p style="color: var(--danger); font-size: 0.85rem; margin-top: 6px;">${escapeHtml(err.message)}</p>
+          </div>
+        `;
+      }
+    }
+
+    function setProxyToolTagFilter(tag) {
+      currentProxyToolTagFilter = tag;
+      document.querySelectorAll("#proxy-tools-tag-filters .tab-btn").forEach(btn => {
+        btn.classList.remove("active");
+      });
+      const btn = document.getElementById(`tab-ptag-${tag}`);
+      if (btn) btn.classList.add("active");
+      filterProxyTools();
+    }
+
+    function filterProxyTools() {
+      const searchVal = (document.getElementById("proxy-tools-search")?.value || "").toLowerCase().trim();
+      let filtered = allProxyTools;
+
+      if (currentProxyToolTagFilter !== "all") {
+        filtered = filtered.filter(tool => {
+          const tags = (tool.tags || []).map(t => String(t).toLowerCase());
+          const name = (tool.name || "").toLowerCase();
+          if (currentProxyToolTagFilter === "github") {
+            return tags.includes("github") || tags.includes("git") || name.startsWith("github_");
+          } else if (currentProxyToolTagFilter === "web") {
+            return tags.includes("web") || tags.includes("search") || name.startsWith("web_");
+          } else if (currentProxyToolTagFilter === "slurm") {
+            return tags.includes("slurm") || name.includes("slurm") || name.includes("server") || name.includes("job") || name.includes("partition") || name.includes("node");
+          } else if (currentProxyToolTagFilter === "auth") {
+            return tags.includes("auth") || tags.includes("token") || name.includes("user") || name.includes("validate");
+          }
+          return tags.includes(currentProxyToolTagFilter);
+        });
+      }
+
+      if (searchVal) {
+        filtered = filtered.filter(tool => {
+          const name = (tool.name || "").toLowerCase();
+          const desc = (tool.description || "").toLowerCase();
+          const tags = (tool.tags || []).join(" ").toLowerCase();
+          return name.includes(searchVal) || desc.includes(searchVal) || tags.includes(searchVal);
+        });
+      }
+
+      renderProxyTools(filtered);
+    }
+
+    function getToolIcon(name, tags) {
+      const lowerName = (name || "").toLowerCase();
+      const lowerTags = (tags || []).map(t => String(t).toLowerCase());
+      if (lowerName.startsWith("github_") || lowerTags.includes("github") || lowerTags.includes("git")) {
+        return "🐙";
+      }
+      if (lowerName.startsWith("web_") || lowerTags.includes("web")) {
+        return "🌐";
+      }
+      if (lowerName.includes("user") || lowerName.includes("auth") || lowerTags.includes("auth")) {
+        return "🔒";
+      }
+      if (lowerName.includes("slurm") || lowerName.includes("job") || lowerName.includes("partition") || lowerName.includes("node")) {
+        return "⚡";
+      }
+      return "🛠️";
+    }
+
+    function renderProxyTools(tools) {
+      const grid = document.getElementById("proxy-tools-grid");
+      if (!grid) return;
+
+      if (!tools || tools.length === 0) {
+        grid.innerHTML = `
+          <div class="empty-state">
+            <div class="empty-state-icon">🔍</div>
+            <h3>No proxy tools match your filter</h3>
+            <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">Try clearing search keywords or selecting "All Tools".</p>
+          </div>
+        `;
+        return;
+      }
+
+      grid.innerHTML = tools.map(tool => {
+        const icon = getToolIcon(tool.name, tool.tags);
+        const tagsHtml = (tool.tags || []).map(t => 
+          `<span class="badge" style="background: rgba(99, 102, 241, 0.12); color: #a5b4fc; font-size: 0.7rem; padding: 2px 6px;">${escapeHtml(t)}</span>`
+        ).join(" ");
+
+        let paramsHtml = "";
+        const properties = tool.parameters?.properties || {};
+        const paramKeys = Object.keys(properties);
+        if (paramKeys.length > 0) {
+          const paramsList = paramKeys.map(k => {
+            const req = (tool.parameters?.required || []).includes(k);
+            return `<code style="font-size: 0.75rem; background: rgba(0,0,0,0.3); padding: 1px 5px; border-radius: 4px; color: ${req ? '#93c5fd' : 'var(--text-muted)'};">${escapeHtml(k)}${req ? '*' : ''}</code>`;
+          }).join(" ");
+          paramsHtml = `
+            <div style="margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.05); font-size: 0.75rem; color: var(--text-dim); display: flex; flex-wrap: wrap; gap: 4px; align-items: center;">
+              <span style="font-weight: 500; margin-right: 2px;">Params:</span>
+              ${paramsList}
+            </div>
+          `;
+        }
+
+        return `
+          <div class="server-card" style="display: flex; flex-direction: column; justify-content: space-between; padding: 16px; background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius-md); transition: all 0.2s ease;">
+            <div>
+              <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px;">
+                <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                  <span style="font-size: 1.25rem;">${icon}</span>
+                  <strong style="font-family: 'JetBrains Mono', monospace; font-size: 0.92rem; color: #60a5fa; word-break: break-all;">
+                    ${escapeHtml(tool.name)}
+                  </strong>
+                </div>
+              </div>
+              <p style="color: var(--text-muted); font-size: 0.84rem; line-height: 1.5; margin: 0; min-height: 38px;">
+                ${escapeHtml(tool.description)}
+              </p>
+            </div>
+            <div>
+              ${tagsHtml ? `<div style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px;">${tagsHtml}</div>` : ''}
+              ${paramsHtml}
+            </div>
+          </div>
+        `;
+      }).join("");
     }
   </script>
 </body>
