@@ -466,9 +466,13 @@ async def execute_server_tool(
         lqcd_logger.info(
             f"User '{current_user}' executing tool '{tool_name}' on backend '{mcp_name}' at {server.url} with args: {args}"
         )
-        transport = StreamableHttpTransport(url=server.url)
+        tool_timeout = float(os.getenv("LQCDMCP_BACKEND_TOOL_TIMEOUT", "300"))
+        transport = StreamableHttpTransport(
+            url=server.url,
+            sse_read_timeout=tool_timeout,
+        )
         try:
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(tool_timeout):
                 async with Client(transport=transport) as client:
                     result = await client.call_tool(tool_name, args)
                     is_error = getattr(result, "isError", False)
@@ -493,14 +497,14 @@ async def execute_server_tool(
                     }
         except asyncio.TimeoutError:
             lqcd_logger.warning(
-                f"Timeout executing tool '{tool_name}' on backend '{mcp_name}'"
+                f"Timeout ({tool_timeout:.0f}s) executing tool '{tool_name}' on backend '{mcp_name}'"
             )
             return {
                 "status": "timeout",
                 "mcp_name": mcp_name,
                 "tool_name": tool_name,
                 "is_error": True,
-                "output": f"Timeout (60s) executing tool '{tool_name}' on '{mcp_name}'.",
+                "output": f"Timeout ({tool_timeout:.0f}s) executing tool '{tool_name}' on '{mcp_name}'.",
             }
         except Exception as e:
             lqcd_logger.error(
