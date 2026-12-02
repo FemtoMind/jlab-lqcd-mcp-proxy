@@ -15,6 +15,7 @@ import json
 import os
 import shlex
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -24,6 +25,10 @@ from fastmcp import Context, FastMCP
 
 from lqcd_logger import lqcd_logger
 from server_util import get_hostname_and_ip_address, register_mcp_slurm_server
+
+# Default max seconds codex_start/codex_run/codex_exec will wait before returning
+# control to the caller while letting Codex continue in the background.
+DEFAULT_WAIT_TIMEOUT: float = float(os.getenv("CODEX_RUN_WAIT_TIMEOUT", "30"))
 
 # Initialize FastMCP Server
 codex_mcp = FastMCP("LQCD Codex Slurm Server")
@@ -76,8 +81,24 @@ class CodexState:
     extra_env: dict[str, str] = field(default_factory=dict)
     current_session_id: Optional[str] = None
     active_process: Optional[asyncio.subprocess.Process] = None
+    active_task: Optional[asyncio.Task] = None
+    task_status: str = "idle"  # idle | running | completed | failed | cancelled
+    task_started_at: Optional[float] = None
+    task_finished_at: Optional[float] = None
+    task_prompt: Optional[str] = None
+    live_messages: list[str] = field(default_factory=list)
+    live_events_count: int = 0
+    last_result: Optional[dict[str, Any]] = None
     proxy_url: Optional[str] = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def is_task_running(self) -> bool:
+        """Return True if a background Codex task or subprocess is currently active."""
+        if self.active_task is not None and not self.active_task.done():
+            return True
+        if self.active_process is not None and self.active_process.returncode is None:
+            return True
+        return False
 
     async def update_config(
         self,
@@ -102,7 +123,7 @@ class CodexState:
             if config_overrides is not None:
                 self.config_overrides = config_overrides
             if session_id is not None:
-                self.current_session_id = session_id
+                self.current_session_id = session_id or None
             if proxy_url is not None:
                 self.proxy_url = proxy_url
             if extra_env is not None:
@@ -110,7 +131,11 @@ class CodexState:
                 if parsed_env:
                     self.extra_env.update(parsed_env)
 
-    async def set_active_process(self, proc: Optional[asyncio.subprocess.Process], session_id: str):
+    async def set_active_process(
+        self,
+        proc: Optional[asyncio.subprocess.Process],
+        session_id: Optional[str] = None,
+    ):
         async with self._lock:
             self.active_process = proc
             if session_id:
@@ -119,9 +144,11 @@ class CodexState:
     async def cancel_active(self, reset_session: bool = False) -> bool:
         async with self._lock:
             proc = self.active_process
+            task = self.active_task
             if reset_session:
                 self.current_session_id = None
 
+        cancelled = False
         if proc and proc.returncode is None:
             lqcd_logger.info(f"Terminating active Codex process (pid={proc.pid})")
             proc.terminate()
@@ -129,19 +156,45 @@ class CodexState:
                 await asyncio.wait_for(proc.wait(), timeout=3.0)
             except asyncio.TimeoutError:
                 proc.kill()
+            cancelled = True
+
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            cancelled = True
+
+        if cancelled:
             async with self._lock:
                 self.active_process = None
-            return True
-        return False
+                self.active_task = None
+                self.task_status = "cancelled"
+                self.task_finished_at = time.monotonic()
+
+        return cancelled
 
     async def get_summary(self) -> dict[str, Any]:
         async with self._lock:
-            is_running = self.active_process is not None and self.active_process.returncode is None
+            is_running = self.is_task_running()
             configured_env_keys = list(self.extra_env.keys())
-            return {
+            elapsed: Optional[float] = None
+            if self.task_started_at is not None:
+                end_time = (
+                    time.monotonic()
+                    if is_running or self.task_finished_at is None
+                    else self.task_finished_at
+                )
+                elapsed = round(max(0.0, end_time - self.task_started_at), 2)
+
+            summary: dict[str, Any] = {
                 "cli_command": self.cli_command,
                 "current_session_id": self.current_session_id,
                 "is_running": is_running,
+                "task_status": "running" if is_running else self.task_status,
+                "elapsed_seconds": elapsed,
+                "events_count": self.live_events_count,
                 "profile": self.profile,
                 "model": self.model,
                 "workdir": self.workdir or os.getcwd(),
@@ -149,6 +202,29 @@ class CodexState:
                 "config_overrides": self.config_overrides,
                 "configured_env_vars": configured_env_keys,
             }
+
+            if is_running:
+                summary["partial_output"] = "\n".join(
+                    [m for m in self.live_messages if m]
+                ).strip()
+                summary["message"] = (
+                    f"Codex is still running (session_id={self.current_session_id}, "
+                    f"elapsed={elapsed}s). Call 'codex_status' again later to retrieve the final output."
+                )
+            elif self.last_result is not None:
+                summary["last_result"] = self.last_result
+                summary["output"] = self.last_result.get("output", "")
+                summary["returncode"] = self.last_result.get("returncode")
+                summary["success"] = self.last_result.get("success")
+                summary["stderr"] = self.last_result.get("stderr")
+                if self.task_status == "completed":
+                    summary["message"] = "Last Codex task completed successfully."
+                elif self.task_status == "failed":
+                    summary["message"] = "Last Codex task finished with an error."
+                elif self.task_status == "cancelled":
+                    summary["message"] = "Last Codex task was cancelled."
+
+            return summary
 
 
 # Global state singleton for this server instance
@@ -204,9 +280,49 @@ async def run_codex_process(
     workdir: Optional[str] = None,
     model: Optional[str] = None,
     bypass_sandbox: bool = True,
+    wait_timeout: Optional[float] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Execute Codex CLI via subprocess using cached configuration and active session context."""
+    """
+    Execute Codex CLI via subprocess using cached configuration and active session context.
+
+    Waits up to `wait_timeout` seconds (default: DEFAULT_WAIT_TIMEOUT = 30s). If the Codex
+    process finishes within that window, returns the complete result immediately. Otherwise,
+    lets Codex continue running in the background and returns `status="running"` with the
+    `session_id` so the caller can poll `codex_status` later for the final output.
+    """
+    effective_wait_timeout = (
+        DEFAULT_WAIT_TIMEOUT if wait_timeout is None else max(0.0, float(wait_timeout))
+    )
+
+    # Prevent launching overlapping Codex runs on the same server
+    async with state._lock:
+        if state.is_task_running():
+            elapsed = (
+                round(max(0.0, time.monotonic() - state.task_started_at), 2)
+                if state.task_started_at is not None
+                else None
+            )
+            return {
+                "status": "running",
+                "completed": False,
+                "already_running": True,
+                "session_id": state.current_session_id,
+                "cli_command": state.cli_command,
+                "profile": state.profile,
+                "model": state.model,
+                "elapsed_seconds": elapsed,
+                "events_count": state.live_events_count,
+                "partial_output": "\n".join(
+                    [m for m in state.live_messages if m]
+                ).strip(),
+                "message": (
+                    f"A Codex task is already running (session_id={state.current_session_id}). "
+                    "Call 'codex_status' to check progress and retrieve the final output, "
+                    "or call 'codex_cancel' before starting a new task."
+                ),
+            }
+
     # Merge overrides with cached state
     active_cli = cli_command or state.cli_command
     active_profile = profile if profile is not None else state.profile
@@ -261,7 +377,7 @@ async def run_codex_process(
         env.update(state.extra_env)
 
     lqcd_logger.info(
-        f"Spawning: {' '.join(shlex.quote(a) for a in args[:6])}... [resume={active_session_id is not None}] in {active_workdir}"
+        f"Spawning: {' '.join(shlex.quote(a) for a in args[:6])}... [resume={active_session_id is not None}, wait_timeout={effective_wait_timeout:g}s] in {active_workdir}"
     )
 
     proc = await asyncio.create_subprocess_exec(
@@ -274,87 +390,210 @@ async def run_codex_process(
         limit=16 * 1024 * 1024,  # 16 MB buffer to handle large tool outputs and search payloads
     )
 
+    started_at = time.monotonic()
     tracked_session_id = active_session_id or f"codex-proc-{proc.pid}"
-    await state.set_active_process(proc, tracked_session_id)
+    caller_attached = True
 
-    messages = []
-    events = []
+    async with state._lock:
+        state.active_process = proc
+        state.current_session_id = tracked_session_id
+        state.task_status = "running"
+        state.task_started_at = started_at
+        state.task_finished_at = None
+        state.task_prompt = prompt
+        state.live_messages = []
+        state.live_events_count = 0
+        state.last_result = None
+
+    async def _run_and_collect() -> dict[str, Any]:
+        nonlocal tracked_session_id, caller_attached
+        messages: list[str] = []
+        events_count = 0
+        stderr_data = b""
+
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        stderr_task = asyncio.create_task(proc.stderr.read())
+
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                line_str = line.decode("utf-8", errors="replace").strip()
+                if not line_str:
+                    continue
+
+                try:
+                    event_data = json.loads(line_str)
+                    events_count += 1
+                    state.live_events_count = events_count
+
+                    # Capture session / thread ID emitted by Codex runtime
+                    if isinstance(event_data, dict):
+                        sid = (
+                            event_data.get("thread_id")
+                            or event_data.get("session_id")
+                            or (
+                                event_data.get("id")
+                                if event_data.get("type") in ("session_started", "thread.started")
+                                else None
+                            )
+                        )
+                        if sid:
+                            tracked_session_id = str(sid)
+                            state.current_session_id = tracked_session_id
+
+                        # Extract assistant message contents (supports item.completed, item_created, agent_message)
+                        ev_type = event_data.get("type", "")
+                        if ev_type in ("item.completed", "item_created", "item_completed"):
+                            item = event_data.get("item", {})
+                            if isinstance(item, dict):
+                                item_type = item.get("type", "")
+                                if item_type in ("agent_message", "message"):
+                                    content = item.get("text") or item.get("content") or ""
+                                    if content:
+                                        messages.append(content)
+                                        state.live_messages.append(content)
+
+                        # Stream text delta back to the MCP caller while still attached
+                        if caller_attached and ctx and ev_type in ("item_delta", "item.delta"):
+                            delta_text = (
+                                event_data.get("delta", {}).get("text", "")
+                                if isinstance(event_data.get("delta"), dict)
+                                else ""
+                            )
+                            if delta_text:
+                                try:
+                                    await ctx.info(delta_text)
+                                except Exception:
+                                    caller_attached = False
+                except json.JSONDecodeError:
+                    messages.append(line_str)
+                    state.live_messages.append(line_str)
+
+            await proc.wait()
+            stderr_data = await stderr_task
+        except asyncio.CancelledError:
+            if not stderr_task.done():
+                stderr_task.cancel()
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+            async with state._lock:
+                state.active_process = None
+                state.task_status = "cancelled"
+                state.task_finished_at = time.monotonic()
+            raise
+        except Exception as e:
+            if not stderr_task.done():
+                stderr_task.cancel()
+            lqcd_logger.error(f"Error while running Codex process: {e}")
+            finished_at = time.monotonic()
+            err_result = {
+                "status": "failed",
+                "completed": True,
+                "session_id": tracked_session_id,
+                "cli_command": active_cli,
+                "profile": active_profile,
+                "model": active_model,
+                "returncode": proc.returncode,
+                "success": False,
+                "output": "\n".join([m for m in messages if m]).strip(),
+                "stderr": str(e),
+                "events_count": events_count,
+                "elapsed_seconds": round(max(0.0, finished_at - started_at), 2),
+            }
+            async with state._lock:
+                state.active_process = None
+                state.task_status = "failed"
+                state.task_finished_at = finished_at
+                state.last_result = err_result
+            return err_result
+
+        # Clean up harmless informational stderr lines from Codex CLI
+        filtered_stderr = []
+        if stderr_data:
+            raw_stderr = stderr_data.decode("utf-8", errors="replace").strip()
+            for line in raw_stderr.splitlines():
+                line_s = line.strip()
+                # Ignore non-error CLI status messages
+                if line_s == "Reading additional input from stdin...":
+                    continue
+                if line_s:
+                    filtered_stderr.append(line_s)
+        stderr_text = "\n".join(filtered_stderr).strip() if filtered_stderr else None
+
+        finished_at = time.monotonic()
+        succeeded = proc.returncode == 0
+        result = {
+            "status": "completed" if succeeded else "failed",
+            "completed": True,
+            "session_id": tracked_session_id,
+            "cli_command": active_cli,
+            "profile": active_profile,
+            "model": active_model,
+            "returncode": proc.returncode,
+            "success": succeeded,
+            "output": "\n".join([m for m in messages if m]).strip(),
+            "stderr": stderr_text,
+            "events_count": events_count,
+            "elapsed_seconds": round(max(0.0, finished_at - started_at), 2),
+        }
+
+        async with state._lock:
+            state.active_process = None
+            state.current_session_id = tracked_session_id
+            state.task_status = "completed" if succeeded else "failed"
+            state.task_finished_at = finished_at
+            state.last_result = result
+
+        lqcd_logger.info(
+            f"Codex process finished (session_id={tracked_session_id}, rc={proc.returncode}, elapsed={result['elapsed_seconds']}s)"
+        )
+        return result
+
+    bg_task = asyncio.create_task(_run_and_collect())
+    async with state._lock:
+        state.active_task = bg_task
 
     try:
-        assert proc.stdout is not None
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            line_str = line.decode("utf-8", errors="replace").strip()
-            if not line_str:
-                continue
-
-            try:
-                event_data = json.loads(line_str)
-                events.append(event_data)
-
-                # Capture session / thread ID emitted by Codex runtime
-                if isinstance(event_data, dict):
-                    sid = (
-                        event_data.get("thread_id")
-                        or event_data.get("session_id")
-                        or (event_data.get("id") if event_data.get("type") in ("session_started", "thread.started") else None)
-                    )
-                    if sid:
-                        tracked_session_id = str(sid)
-                        state.current_session_id = tracked_session_id
-
-                    # Extract assistant message contents (supports item.completed, item_created, agent_message)
-                    ev_type = event_data.get("type", "")
-                    if ev_type in ("item.completed", "item_created", "item_completed"):
-                        item = event_data.get("item", {})
-                        if isinstance(item, dict):
-                            item_type = item.get("type", "")
-                            if item_type in ("agent_message", "message"):
-                                content = item.get("text") or item.get("content") or ""
-                                if content:
-                                    messages.append(content)
-
-                    # Stream text delta back to the MCP caller
-                    if ctx and ev_type in ("item_delta", "item.delta"):
-                        delta_text = (
-                            event_data.get("delta", {}).get("text", "")
-                            if isinstance(event_data.get("delta"), dict)
-                            else ""
-                        )
-                        if delta_text:
-                            await ctx.info(delta_text)
-            except json.JSONDecodeError:
-                messages.append(line_str)
-
-        _, stderr_data = await proc.communicate()
+        if effective_wait_timeout > 0:
+            done, _ = await asyncio.wait({bg_task}, timeout=effective_wait_timeout)
+            if bg_task in done:
+                return bg_task.result()
     finally:
-        await state.set_active_process(None, tracked_session_id)
+        # Caller is returning now; stop trying to stream ctx.info deltas to a closed request
+        caller_attached = False
 
-    # Clean up harmless informational stderr lines from Codex CLI
-    filtered_stderr = []
-    if stderr_data:
-        raw_stderr = stderr_data.decode("utf-8", errors="replace").strip()
-        for line in raw_stderr.splitlines():
-            line_s = line.strip()
-            # Ignore non-error CLI status messages
-            if line_s == "Reading additional input from stdin...":
-                continue
-            if line_s:
-                filtered_stderr.append(line_s)
-    stderr_text = "\n".join(filtered_stderr).strip() if filtered_stderr else None
+    # Still running after wait_timeout -> let background task continue and notify caller
+    async with state._lock:
+        elapsed = round(max(0.0, time.monotonic() - started_at), 2)
+        current_sid = state.current_session_id or tracked_session_id
+        partial_output = "\n".join([m for m in state.live_messages if m]).strip()
+        ev_count = state.live_events_count
 
+    lqcd_logger.info(
+        f"Codex still running after {effective_wait_timeout:g}s (session_id={current_sid}); continuing in background."
+    )
     return {
-        "session_id": tracked_session_id,
+        "status": "running",
+        "completed": False,
+        "session_id": current_sid,
         "cli_command": active_cli,
         "profile": active_profile,
         "model": active_model,
-        "returncode": proc.returncode,
-        "success": proc.returncode == 0,
-        "output": "\n".join([m for m in messages if m]).strip(),
-        "stderr": stderr_text,
-        "events_count": len(events),
+        "elapsed_seconds": elapsed,
+        "events_count": ev_count,
+        "partial_output": partial_output,
+        "message": (
+            f"Codex did not finish within {effective_wait_timeout:g}s and is continuing in the background "
+            f"(session_id={current_sid}). Call 'codex_status' later to check progress and retrieve "
+            "the final output, or 'codex_cancel' to stop it."
+        ),
     }
 
 
@@ -368,9 +607,12 @@ async def codex_usage_guide() -> str:
         "Interactive Codex runner on Slurm:\n"
         "1. (Optional) Call 'codex_start' or 'codex_configure' to set custom extra_env (e.g. for LiteLLM, "
         "OpenRouter, OpenAI), profile, or default working directory.\n"
-        "2. Call 'codex_run' with your prompt. The session ID is automatically cached and reused "
+        "2. Call 'codex_run' (or 'codex_exec') with your prompt. The session ID is automatically cached and reused "
         "for subsequent calls (multi-turn conversation).\n"
-        "3. Check status with 'codex_status', or end/reset with 'codex_cancel'."
+        "3. By default, 'codex_start'/'codex_run'/'codex_exec' wait up to 30 seconds. If the task is still running, "
+        "they return status='running' with the session_id while Codex continues in the background.\n"
+        "4. Call 'codex_status' (optionally with wait_seconds) to poll progress and retrieve the final output once done, "
+        "or 'codex_cancel' to stop/reset."
     )
 
 
@@ -393,7 +635,7 @@ async def codex_configure(
     extra_env: Optional[Union[dict[str, str], str]] = None,
 ) -> dict[str, Any]:
     """Configure Codex settings, proxy URL, and environment variables into memory."""
-    new_session_id = None if reset_session_id else state.current_session_id
+    new_session_id = "" if reset_session_id else None
     await state.update_config(
         cli_command=cli_command,
         profile=profile,
@@ -410,53 +652,10 @@ async def codex_configure(
 
 @codex_mcp.tool(
     description=(
-        "Start a new Codex session or initialize settings and immediately run the first prompt. "
-        "Accepts optional extra_env for provider secrets and endpoints. Caches the session ID "
-        "and configurations for follow-up 'codex_run' calls."
-    )
-)
-async def codex_start(
-    prompt: str,
-    cli_command: str = "lite codex",
-    profile: Optional[str] = None,
-    workdir: Optional[str] = None,
-    model: Optional[str] = None,
-    proxy_url: Optional[str] = None,
-    config_overrides: Optional[list[str]] = None,
-    bypass_sandbox: bool = True,
-    extra_env: Optional[Union[dict[str, str], str]] = None,
-    ctx: Optional[Context] = None,
-) -> dict[str, Any]:
-    """Start a fresh session with optional environment variable configuration."""
-    # Reset existing session ID to force a new session
-    await state.update_config(
-        cli_command=cli_command,
-        profile=profile,
-        workdir=workdir,
-        model=model,
-        proxy_url=proxy_url,
-        config_overrides=config_overrides,
-        extra_env=extra_env,
-        session_id="",
-    )
-
-    return await run_codex_process(
-        prompt=prompt,
-        cli_command=state.cli_command,
-        profile=state.profile,
-        config_overrides=state.config_overrides,
-        session_id=None,  # start fresh
-        workdir=state.workdir,
-        model=state.model,
-        bypass_sandbox=bypass_sandbox,
-        ctx=ctx,
-    )
-
-
-@codex_mcp.tool(
-    description=(
         "Send a prompt to Codex. Automatically reuses the cached session ID, working directory, "
-        "and environment variables from prior calls for seamless multi-turn interaction."
+        "and environment variables from prior calls. Waits up to wait_timeout seconds (default 30s); "
+        "if Codex is still running, returns status='running' with the session_id and continues in "
+        "the background — call 'codex_status' later to check progress and retrieve the final result."
     )
 )
 async def codex_run(
@@ -465,6 +664,7 @@ async def codex_run(
     model: Optional[str] = None,
     workdir: Optional[str] = None,
     bypass_sandbox: bool = True,
+    wait_timeout: Optional[float] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Run Codex using cached session state."""
@@ -477,6 +677,7 @@ async def codex_run(
         workdir=workdir,
         model=model,
         bypass_sandbox=bypass_sandbox,
+        wait_timeout=wait_timeout,
         ctx=ctx,
     )
 
@@ -484,13 +685,26 @@ async def codex_run(
 # Alias codex_exec to codex_run for backwards compatibility
 codex_exec = codex_mcp.tool(
     name="codex_exec",
-    description="Alias for codex_run: execute or continue a task with the cached session.",
+    description=(
+        "Alias for codex_run: execute or continue a task with the cached session. "
+        "Waits up to wait_timeout seconds (default 30s); if still running, returns session_id "
+        "and continues in the background so you can poll 'codex_status'."
+    ),
 )(codex_run)
 
 
-@codex_mcp.tool(description="Check current Codex runner status, active session ID, and cached settings.")
-async def codex_status() -> dict[str, Any]:
-    """Get the current state and session summary."""
+@codex_mcp.tool(
+    description=(
+        "Check current Codex runner status, active session ID, partial output while running, "
+        "and the final output/result once completed. Optionally pass wait_seconds (up to 60s) "
+        "to wait briefly for an active task to finish before returning."
+    )
+)
+async def codex_status(wait_seconds: float = 0.0) -> dict[str, Any]:
+    """Get the current state, live progress, and final result of the latest Codex task."""
+    task = state.active_task
+    if wait_seconds and wait_seconds > 0 and task is not None and not task.done():
+        await asyncio.wait({task}, timeout=min(float(wait_seconds), 60.0))
     return await state.get_summary()
 
 
@@ -528,6 +742,61 @@ async def codex_list_profiles() -> dict[str, Any]:
         "has_base_config": has_base_config,
         "profiles": sorted(profiles),
     }
+
+
+@codex_mcp.tool(
+    description=(
+        "Start a new Codex session or initialize settings and immediately run the first prompt. "
+        "Waits up to wait_timeout seconds (default 30s); if still running, returns status='running' "
+        "and session_id while continuing in the background — call 'codex_status' later to get the result."
+    )
+)
+async def codex_start(
+    prompt: str,
+    cli_command: str = "lite codex",
+    profile: Optional[str] = None,
+    workdir: Optional[str] = None,
+    model: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    config_overrides: Optional[list[str]] = None,
+    bypass_sandbox: bool = True,
+    extra_env: Optional[Union[dict[str, str], str]] = None,
+    wait_timeout: Optional[float] = None,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Start a fresh session with optional environment variable configuration."""
+    # Do not clobber active session state if a task is already running
+    if state.is_task_running():
+        return await run_codex_process(
+            prompt=prompt,
+            wait_timeout=wait_timeout,
+            ctx=ctx,
+        )
+
+    # Reset existing session ID to force a new session
+    await state.update_config(
+        cli_command=cli_command,
+        profile=profile,
+        workdir=workdir,
+        model=model,
+        proxy_url=proxy_url,
+        config_overrides=config_overrides,
+        extra_env=extra_env,
+        session_id="",
+    )
+
+    return await run_codex_process(
+        prompt=prompt,
+        cli_command=state.cli_command,
+        profile=state.profile,
+        config_overrides=state.config_overrides,
+        session_id=None,  # start fresh
+        workdir=state.workdir,
+        model=state.model,
+        bypass_sandbox=bypass_sandbox,
+        wait_timeout=wait_timeout,
+        ctx=ctx,
+    )
 
 
 # ===========================================================================
@@ -581,9 +850,18 @@ if __name__ == "__main__":
         default="http://127.0.0.1:8000",
         help="LQCD MCP Proxy Server URL",
     )
+    parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=DEFAULT_WAIT_TIMEOUT,
+        help="Default seconds to wait before codex_run/codex_exec/codex_start returns running status (env: CODEX_RUN_WAIT_TIMEOUT, default: 30)",
+    )
     args = parser.parse_args()
+    DEFAULT_WAIT_TIMEOUT = max(0.0, float(args.wait_timeout))
 
     mcp_name = asyncio.run(setup_run(args.proxy_url, args.port))
-    lqcd_logger.info(f"Codex Slurm MCP server '{mcp_name}' ready on port {args.port}.")
+    lqcd_logger.info(
+        f"Codex Slurm MCP server '{mcp_name}' ready on port {args.port} (wait_timeout={DEFAULT_WAIT_TIMEOUT:g}s)."
+    )
 
     uvicorn.run(codex_mcp_app, host="0.0.0.0", port=args.port)

@@ -2382,9 +2382,13 @@ async def call_backend_tool(
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 
-    transport = StreamableHttpTransport(url=backend_mcp_server.url)
+    tool_timeout = float(os.getenv("LQCDMCP_BACKEND_TOOL_TIMEOUT", "300"))
+    transport = StreamableHttpTransport(
+        url=backend_mcp_server.url,
+        sse_read_timeout=tool_timeout,
+    )
     try:
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(tool_timeout):
             async with Client(transport=transport) as client:
                 result = await client.call_tool(tool_name, arguments)
                 if hasattr(result, "content") and result.content:
@@ -2398,6 +2402,15 @@ async def call_backend_tool(
                     prefix = "[Error] " if getattr(result, "isError", False) else ""
                     return prefix + ("\n".join(outputs) if outputs else str(result))
                 return str(result)
+    except asyncio.TimeoutError:
+        lqcd_logger.warning(
+            f"Timeout ({tool_timeout:.0f}s) invoking tool '{tool_name}' on backend '{mcp_name}'"
+        )
+        if ctx:
+            await ctx.warning(
+                f"Timeout ({tool_timeout:.0f}s) invoking tool '{tool_name}' on backend '{mcp_name}'"
+            )
+        return f"Timeout ({tool_timeout:.0f}s) executing tool '{tool_name}' on '{mcp_name}'."
     except Exception as e:
         lqcd_logger.error(
             f"Error invoking tool '{tool_name}' on backend '{mcp_name}': {e}"

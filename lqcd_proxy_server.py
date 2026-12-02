@@ -528,7 +528,9 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
     status = 200
 
     # Forward the request with Streaming
-    client = httpx.AsyncClient()
+    # Allow unbounded SSE read time while keeping connect/write/pool timeouts bounded
+    proxy_timeout = httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0)
+    client = httpx.AsyncClient(timeout=proxy_timeout)
     try:
         rp_req = client.build_request(
             method=method,
@@ -536,7 +538,7 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
             content=forward_content,
             headers=headers,
             params=request.query_params,
-            timeout=30.0,
+            timeout=proxy_timeout,
         )
         rp_resp = await client.send(rp_req, stream=True)
     except httpx.ConnectError as e:
