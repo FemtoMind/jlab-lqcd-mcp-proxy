@@ -23,5 +23,11 @@ PROXY_CERT_FILE=/usr/local/lqcd_proxy/certificate/fullchain.pem
 PROXY_KEY_FILE=/usr/local/lqcd_proxy/certificate/privkey.pem
 # Log file
 PROXY_LOG_FILE=/usr/local/lqcd_proxy/logs/server.log
+# Timeout (in seconds) when the proxy or dashboard executes a tool on a backend MCP server
+LQCDMCP_BACKEND_TOOL_TIMEOUT=300
+# Cache TTL (in seconds) for validated Globus/OIDC tokens on the web dashboard (300s = 10 x 30s refreshes)
+DASHBOARD_TOKEN_CACHE_TTL=300
+# Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before codex_run/codex_exec/codex_start continues in background)
+# is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode
 DEBUG=true
