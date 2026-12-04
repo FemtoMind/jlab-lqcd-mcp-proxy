@@ -885,7 +885,7 @@ python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
   --listen-port 8200</code></pre>
               </div>
               <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">
-                💡 <em>Security Note:</em> Do not hardcode sensitive API keys or GitHub tokens in your <code>sbatch</code> script. Set them dynamically at runtime via <code>codex_configure</code> so they never touch disk or process tables.
+                💡 <em>Security Note:</em> Do not hardcode sensitive API keys or GitHub tokens in your <code>sbatch</code> script. Set them dynamically at runtime via <code>slurm_codex_configure</code> so they never touch disk or process tables.
               </p>
             </div>
           </div>
@@ -895,11 +895,11 @@ python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
             <div class="step-body">
               <div class="step-title">Dynamic Runtime Configuration (Zero Secret Exposure)</div>
               <p style="color: var(--text-muted); font-size: 0.875rem;">
-                Once the job is running on a Slurm node, invoke the <code>codex_configure</code> tool from the Web Dashboard or your MCP client to pass your credentials safely in memory:
+                Once the job is running on a Slurm node, invoke the <code>slurm_codex_configure</code> tool from the Web Dashboard or your MCP client to pass your credentials safely in memory:
               </p>
               <div class="code-wrapper">
                 <div class="code-header">
-                  <span>codex_configure Tool Parameters</span>
+                  <span>slurm_codex_configure Tool Parameters</span>
                   <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                 </div>
                 <pre><code>{
@@ -935,11 +935,11 @@ python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
                 </div>
                 <div class="feature-box">
                   <div class="feature-box-title">🔄 Multi-turn State Resumption</div>
-                  <div class="feature-box-desc">Call <code>codex_run</code> repeatedly with natural language instructions; Codex preserves conversational context across turns.</div>
+                  <div class="feature-box-desc">Call <code>slurm_codex_run</code> repeatedly with natural language instructions; Codex preserves conversational context across turns.</div>
                 </div>
                 <div class="feature-box">
                   <div class="feature-box-title">🛑 Safe Cancellation</div>
-                  <div class="feature-box-desc">Runaway commands can be immediately halted using the <code>codex_cancel</code> tool from the dashboard.</div>
+                  <div class="feature-box-desc">Runaway commands can be immediately halted using the <code>slurm_codex_cancel</code> tool from the dashboard.</div>
                 </div>
               </div>
             </div>

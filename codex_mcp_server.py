@@ -7,7 +7,7 @@
 #   - Generic extra_env dictionary to pass provider secrets and endpoints
 #     (e.g., LITELLM_*, OPENAI_*, OPENROUTER_*) in memory without exposing them
 #     to sbatch, sacct, or Slurm logs.
-#   - Simple workflow: codex_configure / codex_start -> codex_run (multi-turn) -> codex_cancel.
+#   - Simple workflow: slurm_codex_configure / slurm_codex_start -> slurm_codex_run (multi-turn) -> slurm_codex_status / slurm_codex_cancel.
 
 import argparse
 import asyncio
@@ -26,7 +26,7 @@ from fastmcp import Context, FastMCP
 from lqcd_logger import lqcd_logger
 from server_util import get_hostname_and_ip_address, register_mcp_slurm_server
 
-# Default max seconds codex_start/codex_run/codex_exec will wait before returning
+# Default max seconds slurm_codex_start/slurm_codex_run will wait before returning
 # control to the caller while letting Codex continue in the background.
 DEFAULT_WAIT_TIMEOUT: float = float(os.getenv("CODEX_RUN_WAIT_TIMEOUT", "30"))
 
@@ -208,8 +208,8 @@ class CodexState:
                     [m for m in self.live_messages if m]
                 ).strip()
                 summary["message"] = (
-                    f"Codex is still running (session_id={self.current_session_id}, "
-                    f"elapsed={elapsed}s). Call 'codex_status' again later to retrieve the final output."
+                    f"Codex is still running on the remote Slurm node (session_id={self.current_session_id}, "
+                    f"elapsed={elapsed}s). Call 'slurm_codex_status' again later to retrieve the final output."
                 )
             elif self.last_result is not None:
                 summary["last_result"] = self.last_result
@@ -289,7 +289,7 @@ async def run_codex_process(
     Waits up to `wait_timeout` seconds (default: DEFAULT_WAIT_TIMEOUT = 30s). If the Codex
     process finishes within that window, returns the complete result immediately. Otherwise,
     lets Codex continue running in the background and returns `status="running"` with the
-    `session_id` so the caller can poll `codex_status` later for the final output.
+    `session_id` so the caller can poll `slurm_codex_status` later for the final output.
     """
     effective_wait_timeout = (
         DEFAULT_WAIT_TIMEOUT if wait_timeout is None else max(0.0, float(wait_timeout))
@@ -317,9 +317,9 @@ async def run_codex_process(
                     [m for m in state.live_messages if m]
                 ).strip(),
                 "message": (
-                    f"A Codex task is already running (session_id={state.current_session_id}). "
-                    "Call 'codex_status' to check progress and retrieve the final output, "
-                    "or call 'codex_cancel' before starting a new task."
+                    f"A remote Codex task is already running on the Slurm node (session_id={state.current_session_id}). "
+                    "Call 'slurm_codex_status' to check progress and retrieve the final output, "
+                    "or call 'slurm_codex_cancel' before starting a new task."
                 ),
             }
 
@@ -590,9 +590,9 @@ async def run_codex_process(
         "events_count": ev_count,
         "partial_output": partial_output,
         "message": (
-            f"Codex did not finish within {effective_wait_timeout:g}s and is continuing in the background "
-            f"(session_id={current_sid}). Call 'codex_status' later to check progress and retrieve "
-            "the final output, or 'codex_cancel' to stop it."
+            f"Remote Codex did not finish within {effective_wait_timeout:g}s and is continuing in the background "
+            f"on the Slurm node (session_id={current_sid}). Call 'slurm_codex_status' later to check progress and retrieve "
+            "the final output, or 'slurm_codex_cancel' to stop it."
         ),
     }
 
@@ -601,30 +601,31 @@ async def run_codex_process(
 # MCP Prompts & Tools
 # ===========================================================================
 @codex_mcp.prompt()
-async def codex_usage_guide() -> str:
-    """Instructions and workflow for using the Codex Slurm runner."""
+async def slurm_codex_usage_guide() -> str:
+    """Instructions and workflow for using the remote Codex runner on Slurm."""
     return (
-        "Interactive Codex runner on Slurm:\n"
-        "1. (Optional) Call 'codex_start' or 'codex_configure' to set custom extra_env (e.g. for LiteLLM, "
-        "OpenRouter, OpenAI), profile, or default working directory.\n"
-        "2. Call 'codex_run' (or 'codex_exec') with your prompt. The session ID is automatically cached and reused "
+        "Interactive remote Codex runner on a Slurm compute node:\n"
+        "1. (Optional) Call 'slurm_codex_profiles' to see available ~/.codex profiles on the remote node, "
+        "or call 'slurm_codex_start' / 'slurm_codex_configure' to set custom extra_env (e.g. for LiteLLM, "
+        "OpenRouter, OpenAI), profile, or default working directory on the Slurm node.\n"
+        "2. Call 'slurm_codex_run' with your prompt. The session ID is automatically cached and reused "
         "for subsequent calls (multi-turn conversation).\n"
-        "3. By default, 'codex_start'/'codex_run'/'codex_exec' wait up to 30 seconds. If the task is still running, "
+        "3. By default, 'slurm_codex_start'/'slurm_codex_run' wait up to 30 seconds. If the task is still running, "
         "they return status='running' with the session_id while Codex continues in the background.\n"
-        "4. Call 'codex_status' (optionally with wait_seconds) to poll progress and retrieve the final output once done, "
-        "or 'codex_cancel' to stop/reset."
+        "4. Call 'slurm_codex_status' (optionally with wait_seconds) to poll progress and retrieve the final output once done, "
+        "or 'slurm_codex_cancel' to stop/reset."
     )
 
 
 @codex_mcp.tool(
     description=(
-        "Initialize or update the Codex runner settings. Allows setting extra_env "
+        "Initialize or update the remote Codex runner settings on the Slurm compute node. Allows setting extra_env "
         "(as a dict, JSON string, or KEY=VAL lines, e.g. 'LITELLM_PROXY_URL=...\\nLITELLM_PROXY_API_KEY=...'), "
-        "CLI command (e.g. 'lite codex' or 'codex'), profile, model, and working directory. "
-        "All provided settings will be cached for subsequent 'codex_run' calls."
+        "CLI command (e.g. 'lite codex' or 'codex'), profile, model, and remote working directory. "
+        "All provided settings are cached in memory on the Slurm node for subsequent 'slurm_codex_run' calls."
     )
 )
-async def codex_configure(
+async def slurm_codex_configure(
     cli_command: Optional[str] = None,
     profile: Optional[str] = None,
     workdir: Optional[str] = None,
@@ -634,7 +635,7 @@ async def codex_configure(
     reset_session_id: bool = False,
     extra_env: Optional[Union[dict[str, str], str]] = None,
 ) -> dict[str, Any]:
-    """Configure Codex settings, proxy URL, and environment variables into memory."""
+    """Configure remote Codex settings, proxy URL, and environment variables in memory on the Slurm node."""
     new_session_id = "" if reset_session_id else None
     await state.update_config(
         cli_command=cli_command,
@@ -652,13 +653,13 @@ async def codex_configure(
 
 @codex_mcp.tool(
     description=(
-        "Send a prompt to Codex. Automatically reuses the cached session ID, working directory, "
-        "and environment variables from prior calls. Waits up to wait_timeout seconds (default 30s); "
-        "if Codex is still running, returns status='running' with the session_id and continues in "
-        "the background — call 'codex_status' later to check progress and retrieve the final result."
+        "Send a prompt to the remote Codex CLI running on the Slurm compute node. Automatically reuses the cached "
+        "session ID, remote working directory, and environment variables from prior calls. Waits up to wait_timeout "
+        "seconds (default 30s); if Codex is still running, returns status='running' with the session_id and continues "
+        "in the background — call 'slurm_codex_status' later to check progress and retrieve the final result."
     )
 )
-async def codex_run(
+async def slurm_codex_run(
     prompt: str,
     session_id: Optional[str] = None,
     model: Optional[str] = None,
@@ -667,7 +668,7 @@ async def codex_run(
     wait_timeout: Optional[float] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Run Codex using cached session state."""
+    """Run remote Codex on the Slurm compute node using cached session state."""
     return await run_codex_process(
         prompt=prompt,
         cli_command=state.cli_command,
@@ -682,26 +683,15 @@ async def codex_run(
     )
 
 
-# Alias codex_exec to codex_run for backwards compatibility
-codex_exec = codex_mcp.tool(
-    name="codex_exec",
-    description=(
-        "Alias for codex_run: execute or continue a task with the cached session. "
-        "Waits up to wait_timeout seconds (default 30s); if still running, returns session_id "
-        "and continues in the background so you can poll 'codex_status'."
-    ),
-)(codex_run)
-
-
 @codex_mcp.tool(
     description=(
-        "Check current Codex runner status, active session ID, partial output while running, "
-        "and the final output/result once completed. Optionally pass wait_seconds (up to 60s) "
-        "to wait briefly for an active task to finish before returning."
+        "Check current status of the remote Codex runner on the Slurm compute node, including active session ID, "
+        "partial output while running, and the final output/result once completed. Optionally pass wait_seconds "
+        "(up to 60s) to wait briefly for an active task to finish before returning."
     )
 )
-async def codex_status(wait_seconds: float = 0.0) -> dict[str, Any]:
-    """Get the current state, live progress, and final result of the latest Codex task."""
+async def slurm_codex_status(wait_seconds: float = 0.0) -> dict[str, Any]:
+    """Get the current state, live progress, and final result of the latest remote Codex task."""
     task = state.active_task
     if wait_seconds and wait_seconds > 0 and task is not None and not task.done():
         await asyncio.wait({task}, timeout=min(float(wait_seconds), 60.0))
@@ -710,12 +700,12 @@ async def codex_status(wait_seconds: float = 0.0) -> dict[str, Any]:
 
 @codex_mcp.tool(
     description=(
-        "Cancel the active running Codex process. Optionally reset the cached session ID "
-        "so the next call starts a fresh conversation."
+        "Cancel the active running Codex process on the remote Slurm compute node. Optionally reset the cached "
+        "session ID so the next call starts a fresh conversation."
     )
 )
-async def codex_cancel(reset_session: bool = False) -> dict[str, Any]:
-    """Cancel in-flight task and optionally clear session ID."""
+async def slurm_codex_cancel(reset_session: bool = False) -> dict[str, Any]:
+    """Cancel in-flight remote Codex task and optionally clear session ID."""
     was_running = await state.cancel_active(reset_session=reset_session)
     summary = await state.get_summary()
     return {
@@ -725,9 +715,11 @@ async def codex_cancel(reset_session: bool = False) -> dict[str, Any]:
     }
 
 
-@codex_mcp.tool(description="List available configuration profiles found in user's ~/.codex directory.")
-async def codex_list_profiles() -> dict[str, Any]:
-    """Discover available profile config files in ~/.codex."""
+@codex_mcp.tool(
+    description="List available Codex configuration profiles found in ~/.codex on the remote Slurm compute node."
+)
+async def slurm_codex_profiles() -> dict[str, Any]:
+    """Discover available profile config files in ~/.codex on the remote Slurm node."""
     codex_home = Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
     profiles = []
     has_base_config = (codex_home / "config.toml").is_file()
@@ -746,12 +738,12 @@ async def codex_list_profiles() -> dict[str, Any]:
 
 @codex_mcp.tool(
     description=(
-        "Start a new Codex session or initialize settings and immediately run the first prompt. "
-        "Waits up to wait_timeout seconds (default 30s); if still running, returns status='running' "
-        "and session_id while continuing in the background — call 'codex_status' later to get the result."
+        "Start a new Codex session on the remote Slurm compute node (or initialize settings) and immediately run the "
+        "first prompt. Waits up to wait_timeout seconds (default 30s); if still running, returns status='running' "
+        "and session_id while continuing in the background — call 'slurm_codex_status' later to get the result."
     )
 )
-async def codex_start(
+async def slurm_codex_start(
     prompt: str,
     cli_command: str = "lite codex",
     profile: Optional[str] = None,
@@ -764,7 +756,7 @@ async def codex_start(
     wait_timeout: Optional[float] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Start a fresh session with optional environment variable configuration."""
+    """Start a fresh remote Codex session on the Slurm node with optional environment variable configuration."""
     # Do not clobber active session state if a task is already running
     if state.is_task_running():
         return await run_codex_process(
@@ -854,7 +846,7 @@ if __name__ == "__main__":
         "--wait-timeout",
         type=float,
         default=DEFAULT_WAIT_TIMEOUT,
-        help="Default seconds to wait before codex_run/codex_exec/codex_start returns running status (env: CODEX_RUN_WAIT_TIMEOUT, default: 30)",
+        help="Default seconds to wait before slurm_codex_run/slurm_codex_start returns running status (env: CODEX_RUN_WAIT_TIMEOUT, default: 30)",
     )
     args = parser.parse_args()
     DEFAULT_WAIT_TIMEOUT = max(0.0, float(args.wait_timeout))

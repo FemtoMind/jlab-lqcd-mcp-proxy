@@ -27,7 +27,7 @@ PROXY_LOG_FILE=/usr/local/lqcd_proxy/logs/server.log
 LQCDMCP_BACKEND_TOOL_TIMEOUT=300
 # Cache TTL (in seconds) for validated Globus/OIDC tokens on the web dashboard (300s = 10 x 30s refreshes)
 DASHBOARD_TOKEN_CACHE_TTL=300
-# Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before codex_run/codex_exec/codex_start continues in background)
+# Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode
 DEBUG=true
