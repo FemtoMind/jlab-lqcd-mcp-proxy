@@ -467,8 +467,21 @@ async def execute_server_tool(
             f"User '{current_user}' executing tool '{tool_name}' on backend '{mcp_name}' at {server.url} with args: {args}"
         )
         tool_timeout = float(os.getenv("LQCDMCP_BACKEND_TOOL_TIMEOUT", "300"))
+        backend_headers: dict[str, str] = {}
+        bridge_owner = server.owner or current_user
+        if bridge_owner:
+            try:
+                from mcp_oauth import BRIDGE_TOKEN_HEADER, get_bridge_token_manager
+
+                backend_headers[BRIDGE_TOKEN_HEADER] = (
+                    get_bridge_token_manager().issue_token(mcp_name, bridge_owner)
+                )
+            except Exception as e:
+                lqcd_logger.debug(f"Could not attach bridge token header: {e}")
+
         transport = StreamableHttpTransport(
             url=server.url,
+            headers=backend_headers or None,
             sse_read_timeout=tool_timeout,
         )
         try:

@@ -8,20 +8,36 @@
 #     (e.g., LITELLM_*, OPENAI_*, OPENROUTER_*) in memory without exposing them
 #     to sbatch, sacct, or Slurm logs.
 #   - Simple workflow: slurm_codex_configure / slurm_codex_start -> slurm_codex_run (multi-turn) -> slurm_codex_status / slurm_codex_cancel.
+#   - File retrieval workflow: slurm_codex_list_files -> slurm_codex_read_file (small text/code) or
+#     slurm_codex_prepare_download -> streaming HTTP GET /mcp/download/{token} (large/binary/directories).
 
 import argparse
 import asyncio
+import atexit
+import base64
+import fnmatch
+import hashlib
 import json
+import mimetypes
 import os
+import re
+import secrets
 import shlex
 import shutil
+import tarfile
+import tempfile
 import time
+import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Union
+from urllib.parse import urlparse
 
 import uvicorn
 from fastmcp import Context, FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from lqcd_logger import lqcd_logger
 from server_util import get_hostname_and_ip_address, register_mcp_slurm_server
@@ -29,6 +45,18 @@ from server_util import get_hostname_and_ip_address, register_mcp_slurm_server
 # Default max seconds slurm_codex_start/slurm_codex_run will wait before returning
 # control to the caller while letting Codex continue in the background.
 DEFAULT_WAIT_TIMEOUT: float = float(os.getenv("CODEX_RUN_WAIT_TIMEOUT", "30"))
+BRIDGE_TOKEN_HEADER: str = "X-JLab-Bridge-Token"
+
+# File transfer configuration defaults
+DEFAULT_READ_MAX_BYTES: int = int(os.getenv("CODEX_FILE_READ_MAX_BYTES", str(128 * 1024)))
+MAX_READ_BYTES_CAP: int = 1024 * 1024  # 1 MiB hard cap per MCP read call
+DEFAULT_DOWNLOAD_TTL: int = int(os.getenv("CODEX_DOWNLOAD_TTL", "600"))  # 10 minutes
+MAX_DOWNLOAD_TTL: int = 3600  # 1 hour max
+DEFAULT_MAX_DOWNLOAD_BYTES: int = int(
+    os.getenv("CODEX_MAX_DOWNLOAD_BYTES", str(2 * 1024 * 1024 * 1024))
+)  # 2 GiB safety limit (0 = unlimited)
+DOWNLOAD_CHUNK_SIZE: int = 64 * 1024  # 64 KiB streaming chunks
+STRICT_WORKDIR: bool = os.getenv("CODEX_STRICT_WORKDIR", "false").lower() == "true"
 
 # Initialize FastMCP Server
 codex_mcp = FastMCP("LQCD Codex Slurm Server")
@@ -70,6 +98,40 @@ def normalize_extra_env(extra_env: Any) -> dict[str, str]:
 # Stateful Session & Configuration Cache
 # ===========================================================================
 @dataclass
+class DownloadTokenEntry:
+    """Metadata for a staged file or archive available via one-time/short-lived HTTP download."""
+
+    token: str
+    file_path: Path
+    filename: str
+    media_type: str
+    size_bytes: int
+    sha256: str
+    source_paths: list[str]
+    is_temp_archive: bool
+    created_at: float
+    expires_at: float
+    max_downloads: int = 1
+    downloads_used: int = 0
+    in_flight: int = 0
+
+
+def _cleanup_temp_archive(file_path: Path) -> None:
+    """Remove a temporary archive file and its staging parent directory if empty."""
+    try:
+        if file_path.exists():
+            file_path.unlink()
+    except OSError:
+        pass
+    try:
+        parent = file_path.parent
+        if parent.name.startswith("codex_dl_") and parent.is_dir():
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+@dataclass
 class CodexState:
     """In-memory cache for user configuration and active session context."""
 
@@ -90,6 +152,10 @@ class CodexState:
     live_events_count: int = 0
     last_result: Optional[dict[str, Any]] = None
     proxy_url: Optional[str] = None
+    mcp_name: Optional[str] = None
+    listen_port: int = 8080
+    bridge_token: Optional[str] = None
+    download_tokens: dict[str, DownloadTokenEntry] = field(default_factory=dict)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def is_task_running(self) -> bool:
@@ -199,8 +265,11 @@ class CodexState:
                 "model": self.model,
                 "workdir": self.workdir or os.getcwd(),
                 "proxy_url": self.proxy_url,
+                "mcp_name": self.mcp_name,
+                "has_bridge_token": bool(self.bridge_token),
                 "config_overrides": self.config_overrides,
                 "configured_env_vars": configured_env_keys,
+                "staged_downloads_count": len(self.download_tokens),
             }
 
             if is_running:
@@ -229,6 +298,439 @@ class CodexState:
 
 # Global state singleton for this server instance
 state = CodexState()
+
+
+def _cleanup_all_staged_downloads() -> None:
+    """Best-effort cleanup of any remaining temporary download archives on exit."""
+    for entry in list(state.download_tokens.values()):
+        if entry.is_temp_archive:
+            _cleanup_temp_archive(entry.file_path)
+    state.download_tokens.clear()
+
+
+atexit.register(_cleanup_all_staged_downloads)
+
+
+def _purge_expired_downloads_unlocked(now: Optional[float] = None) -> None:
+    """Remove expired or exhausted download entries that have no active transfers. Caller must hold state._lock."""
+    current = time.time() if now is None else now
+    to_remove: list[str] = []
+    for tok, entry in state.download_tokens.items():
+        if entry.in_flight > 0:
+            continue
+        if current >= entry.expires_at or entry.downloads_used >= entry.max_downloads:
+            to_remove.append(tok)
+    for tok in to_remove:
+        entry = state.download_tokens.pop(tok, None)
+        if entry and entry.is_temp_archive:
+            _cleanup_temp_archive(entry.file_path)
+
+
+def _sanitize_filename(name: str, fallback: str = "download") -> str:
+    """Return a safe filename suitable for Content-Disposition headers."""
+    base = Path(name).name.strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return safe or fallback
+
+
+def _resolve_remote_path(
+    path: str, allow_outside_workdir: bool = False
+) -> tuple[Path, Path]:
+    """
+    Resolve a user-supplied remote path relative to active workdir and enforce containment
+    unless allow_outside_workdir=True (and CODEX_STRICT_WORKDIR is not enabled).
+    """
+    base_dir = Path(state.workdir or os.getcwd()).resolve()
+    raw_str = (path or ".").strip() or "."
+    raw_path = Path(raw_str).expanduser()
+    resolved = (base_dir / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+
+    is_within = resolved == base_dir or base_dir in resolved.parents
+    if not is_within:
+        if STRICT_WORKDIR:
+            raise PermissionError(
+                f"Path '{resolved}' is outside active workdir '{base_dir}', and CODEX_STRICT_WORKDIR=true."
+            )
+        if not allow_outside_workdir:
+            raise PermissionError(
+                f"Path '{resolved}' is outside active workdir '{base_dir}'. "
+                "Pass allow_outside_workdir=True if you intentionally want to access files outside workdir."
+            )
+    return resolved, base_dir
+
+
+def _relative_display_path(target: Path, base_dir: Path) -> str:
+    """Return path relative to base_dir when possible, otherwise absolute POSIX path."""
+    try:
+        return str(target.relative_to(base_dir))
+    except ValueError:
+        return str(target)
+
+
+def _sha256_file(file_path: Path) -> tuple[int, str]:
+    """Compute (size_bytes, sha256_hex) for a file on disk."""
+    hasher = hashlib.sha256()
+    total = 0
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(DOWNLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+def _normalize_path_list(paths: Union[str, list[str]]) -> list[str]:
+    """Normalize paths parameter passed as a single string, JSON list string, or list of strings."""
+    if isinstance(paths, list):
+        return [str(p).strip() for p in paths if str(p).strip()]
+    if isinstance(paths, str):
+        text = paths.strip()
+        if not text:
+            return []
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return [str(p).strip() for p in parsed if str(p).strip()]
+            except Exception:
+                pass
+        return [text]
+    return []
+
+
+def _list_files_sync(
+    target_dir: Path,
+    base_dir: Path,
+    pattern: str,
+    recursive: bool,
+    include_hidden: bool,
+    max_entries: int,
+    sort_by: str,
+) -> dict[str, Any]:
+    """Synchronous filesystem listing helper run in a worker thread."""
+    entries: list[dict[str, Any]] = []
+    truncated = False
+
+    def _make_entry(p: Path) -> Optional[dict[str, Any]]:
+        try:
+            st = p.lstat()
+        except OSError:
+            return None
+        if p.is_symlink():
+            kind = "symlink"
+        elif p.is_dir():
+            kind = "dir"
+        else:
+            kind = "file"
+        return {
+            "path": str(p),
+            "relative_path": _relative_display_path(p, base_dir),
+            "name": p.name,
+            "type": kind,
+            "size_bytes": st.st_size if kind != "dir" else None,
+            "mtime": st.st_mtime,
+            "mtime_iso": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        }
+
+    if target_dir.is_file():
+        item = _make_entry(target_dir)
+        if item:
+            entries.append(item)
+    elif not recursive:
+        try:
+            children = list(target_dir.iterdir())
+        except OSError as e:
+            raise OSError(f"Failed to list directory '{target_dir}': {e}") from e
+        for child in children:
+            if not include_hidden and child.name.startswith("."):
+                continue
+            if pattern and pattern != "*" and not fnmatch.fnmatch(child.name, pattern):
+                continue
+            item = _make_entry(child)
+            if item:
+                entries.append(item)
+    else:
+        for root, dirs, files in os.walk(target_dir, followlinks=False):
+            if not include_hidden:
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+            root_path = Path(root)
+            for name in dirs + files:
+                if not include_hidden and name.startswith("."):
+                    continue
+                child = root_path / name
+                rel_to_target = str(child.relative_to(target_dir))
+                if pattern and pattern not in ("*", "**", "**/*"):
+                    if not (
+                        fnmatch.fnmatch(name, pattern)
+                        or fnmatch.fnmatch(rel_to_target, pattern)
+                    ):
+                        continue
+                item = _make_entry(child)
+                if item:
+                    entries.append(item)
+                    if len(entries) >= max_entries * 5:
+                        # Bound memory on huge directory trees before sorting/slicing
+                        truncated = True
+                        break
+            if truncated:
+                break
+
+    if sort_by == "mtime":
+        entries.sort(key=lambda e: (e["mtime"] or 0.0, e["relative_path"]), reverse=True)
+    elif sort_by == "size":
+        entries.sort(key=lambda e: (e["size_bytes"] or -1, e["relative_path"]), reverse=True)
+    else:
+        entries.sort(key=lambda e: (e["type"] != "dir", e["relative_path"]))
+
+    if len(entries) > max_entries:
+        entries = entries[:max_entries]
+        truncated = True
+
+    for e in entries:
+        e.pop("mtime", None)
+
+    return {
+        "workdir": str(base_dir),
+        "base_path": str(target_dir),
+        "pattern": pattern,
+        "recursive": recursive,
+        "count": len(entries),
+        "truncated": truncated,
+        "entries": entries,
+    }
+
+
+def _read_file_chunk_sync(
+    target: Path,
+    base_dir: Path,
+    offset: int,
+    max_bytes: int,
+    encoding: str,
+) -> dict[str, Any]:
+    """Synchronous file chunk reader run in a worker thread."""
+    st = target.stat()
+    size_bytes = st.st_size
+    with open(target, "rb") as f:
+        if offset > 0:
+            f.seek(offset)
+        raw = f.read(max_bytes)
+
+    bytes_read = len(raw)
+    next_offset = offset + bytes_read
+    eof = next_offset >= size_bytes
+
+    enc_mode = (encoding or "auto").lower().strip()
+    if enc_mode == "base64":
+        used_encoding = "base64"
+        content = base64.b64encode(raw).decode("ascii")
+    elif enc_mode in ("utf-8", "utf8", "text"):
+        used_encoding = "utf-8"
+        content = raw.decode("utf-8", errors="replace")
+    else:
+        # auto: prefer strict UTF-8 text when no NUL bytes are present, else base64
+        if b"\x00" in raw:
+            used_encoding = "base64"
+            content = base64.b64encode(raw).decode("ascii")
+        else:
+            try:
+                content = raw.decode("utf-8")
+                used_encoding = "utf-8"
+            except UnicodeDecodeError:
+                used_encoding = "base64"
+                content = base64.b64encode(raw).decode("ascii")
+
+    return {
+        "path": str(target),
+        "relative_path": _relative_display_path(target, base_dir),
+        "filename": target.name,
+        "size_bytes": size_bytes,
+        "offset": offset,
+        "bytes_read": bytes_read,
+        "next_offset": next_offset,
+        "eof": eof,
+        "truncated": not eof,
+        "encoding": used_encoding,
+        "chunk_sha256": hashlib.sha256(raw).hexdigest(),
+        "content": content,
+    }
+
+
+def _build_tar_gz_sync(
+    resolved_paths: list[Path],
+    base_dir: Path,
+    archive_filename: str,
+    max_bytes: int,
+) -> tuple[Path, int, str]:
+    """Create a temporary .tar.gz archive from one or more files/directories and return (path, size, sha256)."""
+    staging_dir = Path(tempfile.mkdtemp(prefix="codex_dl_"))
+    archive_path = staging_dir / archive_filename
+    seen_arcnames: set[str] = set()
+
+    def _unique_arcname(candidate: str) -> str:
+        clean = candidate.lstrip("/").replace("\\", "/")
+        if not clean or clean == ".":
+            clean = "files"
+        if clean not in seen_arcnames:
+            seen_arcnames.add(clean)
+            return clean
+        stem = Path(clean).stem
+        suffix = Path(clean).suffix
+        parent = str(Path(clean).parent)
+        idx = 2
+        while True:
+            alt_name = f"{stem}_{idx}{suffix}"
+            alt = f"{parent}/{alt_name}" if parent != "." else alt_name
+            if alt not in seen_arcnames:
+                seen_arcnames.add(alt)
+                return alt
+            idx += 1
+
+    try:
+        # Pre-check uncompressed size budget when max_bytes is configured
+        if max_bytes > 0:
+            total_src = 0
+            for p in resolved_paths:
+                if p.is_file():
+                    total_src += p.stat().st_size
+                elif p.is_dir():
+                    for root, _, files in os.walk(p, followlinks=False):
+                        for fn in files:
+                            fp = Path(root) / fn
+                            try:
+                                total_src += fp.lstat().st_size
+                            except OSError:
+                                pass
+                            if total_src > max_bytes * 4:
+                                raise ValueError(
+                                    f"Requested files exceed size safety limit (>{max_bytes * 4} bytes uncompressed)."
+                                )
+
+        with tarfile.open(archive_path, "w:gz") as tar:
+            for p in resolved_paths:
+                try:
+                    rel = str(p.relative_to(base_dir))
+                    arcname = p.name if rel == "." else rel
+                except ValueError:
+                    arcname = p.name
+                tar.add(p, arcname=_unique_arcname(arcname))
+
+        size_bytes, sha256_hex = _sha256_file(archive_path)
+        if max_bytes > 0 and size_bytes > max_bytes:
+            raise ValueError(
+                f"Archive size ({size_bytes} bytes) exceeds CODEX_MAX_DOWNLOAD_BYTES ({max_bytes} bytes)."
+            )
+        return archive_path, size_bytes, sha256_hex
+    except Exception:
+        _cleanup_temp_archive(archive_path)
+        raise
+
+
+def _extract_bridge_token(ctx: Optional[Context] = None) -> Optional[str]:
+    """Read X-JLab-Bridge-Token from the incoming FastMCP HTTP request headers, if present."""
+    target_lower = BRIDGE_TOKEN_HEADER.lower()
+    # 1. Try FastMCP Context request headers
+    try:
+        req_ctx = getattr(ctx, "request_context", None) if ctx is not None else None
+        req = getattr(req_ctx, "request", None) if req_ctx is not None else None
+        headers = getattr(req, "headers", None) if req is not None else None
+        if headers:
+            for k, v in headers.items():
+                if str(k).lower() == target_lower and str(v).strip():
+                    return str(v).strip()
+    except Exception:
+        pass
+
+    # 2. Fallback to FastMCP dependency helper (works across FastMCP 3.x)
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        hdrs = get_http_headers(include_all=True)
+        if hdrs:
+            for k, v in hdrs.items():
+                if str(k).lower() == target_lower and str(v).strip():
+                    return str(v).strip()
+    except Exception:
+        pass
+
+    return None
+
+
+def _find_unauthenticated_proxy_mcp_servers(
+    proxy_url: str, env: dict[str, str]
+) -> list[str]:
+    """
+    Inspect ~/.codex/config.toml (read-only) and return any `[mcp_servers.<name>]`
+    entries pointing at `proxy_url/jlab` that have NO static Bearer/Authorization token
+    configured (i.e. OAuth-only desktop entries that would fail with 401 inside a headless
+    Slurm job). Entries with a manually configured Authorization header or active
+    bearer_token_env_var are left untouched.
+    """
+    codex_home = Path(env.get("CODEX_HOME") or os.getenv("CODEX_HOME") or (Path.home() / ".codex"))
+    config_file = codex_home / "config.toml"
+    if not config_file.is_file():
+        return []
+
+    try:
+        data = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    mcp_servers = data.get("mcp_servers")
+    if not isinstance(mcp_servers, dict):
+        return []
+
+    p_ref = urlparse(proxy_url.rstrip("/"))
+    ref_netloc = p_ref.netloc.lower()
+    ref_scheme = p_ref.scheme.lower()
+    if not ref_netloc:
+        return []
+
+    to_disable: list[str] = []
+    for name, cfg in mcp_servers.items():
+        if not isinstance(cfg, dict) or name == "jlab_proxy":
+            continue
+        if cfg.get("enabled") is False:
+            continue
+        raw_url = str(cfg.get("url") or "").strip()
+        if not raw_url:
+            continue
+        parsed = urlparse(raw_url.rstrip("/"))
+        if (
+            parsed.scheme.lower() != ref_scheme
+            or parsed.netloc.lower() != ref_netloc
+            or not parsed.path.rstrip("/").startswith("/jlab")
+        ):
+            continue
+
+        # Respect any manually configured static Bearer/Authorization credentials
+        http_headers = cfg.get("http_headers")
+        if isinstance(http_headers, dict) and any(
+            str(k).lower() == "authorization" and str(v).strip()
+            for k, v in http_headers.items()
+        ):
+            continue
+        env_http_headers = cfg.get("env_http_headers")
+        if isinstance(env_http_headers, dict) and any(
+            str(k).lower() == "authorization" and bool(env.get(str(v).strip()))
+            for k, v in env_http_headers.items()
+        ):
+            continue
+        bearer_var = str(cfg.get("bearer_token_env_var") or "").strip()
+        if bearer_var and env.get(bearer_var):
+            continue
+
+        to_disable.append(str(name))
+
+    return to_disable
+
+
+def _format_toml_key(key: str) -> str:
+    """Format a TOML key segment safely for `codex -c mcp_servers.<key>....`."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key)
 
 
 def resolve_cli_command(cli_command: str) -> list[str]:
@@ -358,23 +860,50 @@ async def run_codex_process(
     for override in active_overrides:
         args.extend(["-c", override])
 
+    # Capture any fresh short-lived bridge token forwarded by the proxy on this request
+    incoming_bridge_token = _extract_bridge_token(ctx)
+    if incoming_bridge_token:
+        async with state._lock:
+            state.bridge_token = incoming_bridge_token
+
+    # Prepare subprocess environment early so we can detect active token env vars
+    env = os.environ.copy()
+    if state.extra_env:
+        env.update(state.extra_env)
+
+    # Prefer explicit user-provided JLAB_MCP_TOKEN, falling back to proxy-issued bridge token
+    effective_jlab_token = (
+        (env.get("JLAB_MCP_TOKEN") or "").strip()
+        or incoming_bridge_token
+        or state.bridge_token
+        or ""
+    )
+    if effective_jlab_token and not env.get("JLAB_MCP_TOKEN"):
+        env["JLAB_MCP_TOKEN"] = effective_jlab_token
+
     # If proxy_url is configured, automatically inject the proxy's MCP endpoint
-    # so Codex can use the proxy's web_search and web_fetch tools!
+    # so Codex can use the proxy's web_search, web_fetch, and GitHub tools!
     if state.proxy_url:
         base_proxy = state.proxy_url.rstrip("/")
         # The main LQCD proxy mounts FastMCP under /jlab/
         proxy_mcp_endpoint = f"{base_proxy}/jlab/"
         args.extend(["-c", f'mcp_servers.jlab_proxy.url="{proxy_mcp_endpoint}"'])
+        args.extend(["-c", "mcp_servers.jlab_proxy.required=false"])
+        if effective_jlab_token:
+            args.extend(
+                ["-c", 'mcp_servers.jlab_proxy.bearer_token_env_var="JLAB_MCP_TOKEN"']
+            )
+        # Suppress unauthenticated OAuth-only proxy duplicates inherited from shared ~/.codex/config.toml
+        # (manually configured static Bearer token entries in config.toml are preserved untouched).
+        for dup_name in _find_unauthenticated_proxy_mcp_servers(state.proxy_url, env):
+            args.extend(
+                ["-c", f"mcp_servers.{_format_toml_key(dup_name)}.enabled=false"]
+            )
 
     if bypass_sandbox:
         args.append("--dangerously-bypass-approvals-and-sandbox")
 
     args.append(prompt)
-
-    # Prepare subprocess environment (inherits current env + cached extra env vars)
-    env = os.environ.copy()
-    if state.extra_env:
-        env.update(state.extra_env)
 
     lqcd_logger.info(
         f"Spawning: {' '.join(shlex.quote(a) for a in args[:6])}... [resume={active_session_id is not None}, wait_timeout={effective_wait_timeout:g}s] in {active_workdir}"
@@ -613,7 +1142,12 @@ async def slurm_codex_usage_guide() -> str:
         "3. By default, 'slurm_codex_start'/'slurm_codex_run' wait up to 30 seconds. If the task is still running, "
         "they return status='running' with the session_id while Codex continues in the background.\n"
         "4. Call 'slurm_codex_status' (optionally with wait_seconds) to poll progress and retrieve the final output once done, "
-        "or 'slurm_codex_cancel' to stop/reset."
+        "or 'slurm_codex_cancel' to stop/reset.\n"
+        "5. To retrieve files produced on the compute node back to your local machine:\n"
+        "   - Call 'slurm_codex_list_files' to browse files in the remote workdir.\n"
+        "   - For small text/code/log files (< ~100 KB), call 'slurm_codex_read_file' and write the returned content locally.\n"
+        "   - For large files, binaries, plots, or directories, call 'slurm_codex_prepare_download' and fetch the returned "
+        "download_url locally with curl (file bytes stream over HTTP and never enter the LLM context)."
     )
 
 
@@ -634,8 +1168,13 @@ async def slurm_codex_configure(
     config_overrides: Optional[list[str]] = None,
     reset_session_id: bool = False,
     extra_env: Optional[Union[dict[str, str], str]] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Configure remote Codex settings, proxy URL, and environment variables in memory on the Slurm node."""
+    incoming_bridge_token = _extract_bridge_token(ctx)
+    if incoming_bridge_token:
+        async with state._lock:
+            state.bridge_token = incoming_bridge_token
     new_session_id = "" if reset_session_id else None
     await state.update_config(
         cli_command=cli_command,
@@ -792,6 +1331,296 @@ async def slurm_codex_start(
 
 
 # ===========================================================================
+# Remote File Retrieval Tools & Streaming HTTP Download Endpoint
+# ===========================================================================
+@codex_mcp.tool(
+    description=(
+        "List files and directories on the remote Slurm compute node (defaulting to the active workdir) "
+        "without invoking the Codex LLM. Supports glob filtering, recursive traversal, and sorting by 'name', "
+        "'mtime' (newest first), or 'size' (largest first). Use this to discover artifacts before reading or downloading."
+    )
+)
+async def slurm_codex_list_files(
+    path: str = ".",
+    pattern: str = "*",
+    recursive: bool = False,
+    include_hidden: bool = False,
+    max_entries: int = 200,
+    sort_by: str = "name",
+    allow_outside_workdir: bool = False,
+) -> dict[str, Any]:
+    """List files on the remote Slurm compute node."""
+    target, base_dir = _resolve_remote_path(path, allow_outside_workdir=allow_outside_workdir)
+    if not target.exists():
+        raise FileNotFoundError(f"Remote path does not exist: {target}")
+
+    clamped_max = max(1, min(int(max_entries), 2000))
+    sort_mode = sort_by if sort_by in ("name", "mtime", "size") else "name"
+    return await asyncio.to_thread(
+        _list_files_sync,
+        target,
+        base_dir,
+        pattern,
+        recursive,
+        include_hidden,
+        clamped_max,
+        sort_mode,
+    )
+
+
+@codex_mcp.tool(
+    description=(
+        "Read a file directly from the remote Slurm compute node without invoking the Codex LLM. "
+        "Best for small text/code/log files (< ~100 KB) or inspecting file chunks; supports 'auto' (UTF-8 for text, "
+        "base64 for binary), 'utf-8', or 'base64' encoding, plus offset/max_bytes chunking (up to 1 MiB per call). "
+        "For large files, plots, binaries, or directories, use 'slurm_codex_prepare_download' instead so file bytes "
+        "do not enter the LLM context window."
+    )
+)
+async def slurm_codex_read_file(
+    path: str,
+    offset: int = 0,
+    max_bytes: int = DEFAULT_READ_MAX_BYTES,
+    encoding: str = "auto",
+    allow_outside_workdir: bool = False,
+) -> dict[str, Any]:
+    """Read a file (or byte range) from the remote Slurm compute node."""
+    target, base_dir = _resolve_remote_path(path, allow_outside_workdir=allow_outside_workdir)
+    if not target.exists():
+        raise FileNotFoundError(f"Remote file does not exist: {target}")
+    if not target.is_file():
+        raise IsADirectoryError(
+            f"Remote path '{target}' is not a regular file. Use 'slurm_codex_list_files' or 'slurm_codex_prepare_download'."
+        )
+
+    clamped_offset = max(0, int(offset))
+    clamped_max = max(1, min(int(max_bytes), MAX_READ_BYTES_CAP))
+    return await asyncio.to_thread(
+        _read_file_chunk_sync,
+        target,
+        base_dir,
+        clamped_offset,
+        clamped_max,
+        encoding,
+    )
+
+
+@codex_mcp.tool(
+    description=(
+        "Stage one or more files or directories on the remote Slurm compute node for direct streaming HTTP download "
+        "to the user's local machine (e.g., via curl), keeping file bytes completely out of the LLM context window. "
+        "A single regular file is streamed directly unless compress=True; multiple paths or directories are bundled "
+        "into a temporary .tar.gz archive. Returns a short-lived, token-protected download URL through the LQCD MCP "
+        "proxy, SHA-256 checksum, and a ready-to-run curl command."
+    )
+)
+async def slurm_codex_prepare_download(
+    paths: Union[str, list[str]],
+    archive_name: Optional[str] = None,
+    compress: bool = False,
+    ttl_seconds: int = DEFAULT_DOWNLOAD_TTL,
+    max_downloads: int = 1,
+    allow_outside_workdir: bool = False,
+) -> dict[str, Any]:
+    """Prepare a short-lived, token-protected streaming HTTP download for remote files or directories."""
+    raw_paths = _normalize_path_list(paths)
+    if not raw_paths:
+        raise ValueError("At least one remote file or directory path must be provided.")
+
+    resolved_paths: list[Path] = []
+    base_dir: Optional[Path] = None
+    for p_str in raw_paths:
+        resolved, bdir = _resolve_remote_path(
+            p_str, allow_outside_workdir=allow_outside_workdir
+        )
+        if not resolved.exists():
+            raise FileNotFoundError(f"Remote path does not exist: {resolved}")
+        resolved_paths.append(resolved)
+        base_dir = bdir
+
+    assert base_dir is not None
+
+    clamped_ttl = max(30, min(int(ttl_seconds), MAX_DOWNLOAD_TTL))
+    clamped_max_dl = max(1, min(int(max_downloads), 10))
+
+    needs_archive = compress or len(resolved_paths) > 1 or any(
+        p.is_dir() for p in resolved_paths
+    )
+
+    if needs_archive:
+        if archive_name:
+            fname = _sanitize_filename(archive_name, fallback="codex_files.tar.gz")
+            if not (fname.endswith(".tar.gz") or fname.endswith(".tgz")):
+                fname = f"{fname}.tar.gz"
+        elif len(resolved_paths) == 1:
+            fname = f"{_sanitize_filename(resolved_paths[0].name, fallback='codex_files')}.tar.gz"
+        else:
+            fname = f"codex_bundle_{int(time.time())}.tar.gz"
+
+        file_path, size_bytes, sha256_hex = await asyncio.to_thread(
+            _build_tar_gz_sync,
+            resolved_paths,
+            base_dir,
+            fname,
+            DEFAULT_MAX_DOWNLOAD_BYTES,
+        )
+        media_type = "application/gzip"
+        is_temp_archive = True
+    else:
+        file_path = resolved_paths[0]
+        fname = _sanitize_filename(archive_name or file_path.name, fallback="download")
+        size_bytes, sha256_hex = await asyncio.to_thread(_sha256_file, file_path)
+        if DEFAULT_MAX_DOWNLOAD_BYTES > 0 and size_bytes > DEFAULT_MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"File size ({size_bytes} bytes) exceeds CODEX_MAX_DOWNLOAD_BYTES ({DEFAULT_MAX_DOWNLOAD_BYTES} bytes)."
+            )
+        guessed_type, _ = mimetypes.guess_type(fname)
+        media_type = guessed_type or "application/octet-stream"
+        is_temp_archive = False
+
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    entry = DownloadTokenEntry(
+        token=token,
+        file_path=file_path,
+        filename=fname,
+        media_type=media_type,
+        size_bytes=size_bytes,
+        sha256=sha256_hex,
+        source_paths=[str(p) for p in resolved_paths],
+        is_temp_archive=is_temp_archive,
+        created_at=now,
+        expires_at=now + clamped_ttl,
+        max_downloads=clamped_max_dl,
+    )
+
+    async with state._lock:
+        _purge_expired_downloads_unlocked(now)
+        state.download_tokens[token] = entry
+        proxy_url = state.proxy_url
+        mcp_name = state.mcp_name
+        listen_port = state.listen_port
+
+    backend_download_path = f"/mcp/download/{token}"
+    proxied_download_path = (
+        f"/cloud/{mcp_name}/download/{token}" if mcp_name else None
+    )
+    if proxy_url and proxied_download_path:
+        download_url = f"{proxy_url.rstrip('/')}{proxied_download_path}"
+    else:
+        download_url = f"http://127.0.0.1:{listen_port}{backend_download_path}"
+
+    curl_command = f"curl -fSL -o {shlex.quote(fname)} {shlex.quote(download_url)}"
+    lqcd_logger.info(
+        f"Staged download '{fname}' ({size_bytes} bytes, archive={is_temp_archive}, ttl={clamped_ttl}s, max_downloads={clamped_max_dl})"
+    )
+
+    return {
+        "status": "ready",
+        "token": token,
+        "filename": fname,
+        "media_type": media_type,
+        "size_bytes": size_bytes,
+        "sha256": sha256_hex,
+        "is_archive": is_temp_archive,
+        "source_paths": entry.source_paths,
+        "ttl_seconds": clamped_ttl,
+        "expires_at_iso": datetime.fromtimestamp(
+            entry.expires_at, tz=timezone.utc
+        ).isoformat(),
+        "max_downloads": clamped_max_dl,
+        "download_url": download_url,
+        "proxied_download_path": proxied_download_path,
+        "backend_download_path": backend_download_path,
+        "curl_command": curl_command,
+        "note": (
+            "Run curl_command on your local machine to download directly to disk without placing file bytes in LLM context. "
+            "If your external proxy base URL differs from proxy_url, prepend your proxy base URL to proxied_download_path. "
+            "Add -k to curl only if your proxy uses a self-signed TLS certificate."
+        ),
+    }
+
+
+@codex_mcp.custom_route("/mcp/download/{token}", methods=["GET"])
+async def download_staged_file(request: Request) -> Response:
+    """Stream a staged file or archive prepared by slurm_codex_prepare_download."""
+    token = request.path_params.get("token", "")
+    now = time.time()
+
+    async with state._lock:
+        _purge_expired_downloads_unlocked(now)
+        entry = state.download_tokens.get(token)
+        if entry is None:
+            return JSONResponse(
+                {"error": "Download token not found, expired, or already used."},
+                status_code=404,
+            )
+        if now >= entry.expires_at:
+            if entry.in_flight == 0:
+                state.download_tokens.pop(token, None)
+                if entry.is_temp_archive:
+                    _cleanup_temp_archive(entry.file_path)
+            return JSONResponse(
+                {"error": "Download token has expired."}, status_code=410
+            )
+        if entry.downloads_used >= entry.max_downloads:
+            return JSONResponse(
+                {"error": "Download token has reached its maximum download count."},
+                status_code=410,
+            )
+        if not entry.file_path.is_file():
+            if entry.in_flight == 0:
+                state.download_tokens.pop(token, None)
+            return JSONResponse(
+                {"error": "Staged file no longer exists on the compute node."},
+                status_code=404,
+            )
+        try:
+            actual_size = entry.file_path.stat().st_size
+        except OSError:
+            return JSONResponse(
+                {"error": "Unable to access staged file on the compute node."},
+                status_code=404,
+            )
+        entry.downloads_used += 1
+        entry.in_flight += 1
+
+    async def _stream_file():
+        f = None
+        try:
+            f = await asyncio.to_thread(open, entry.file_path, "rb")
+            while True:
+                chunk = await asyncio.to_thread(f.read, DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if f is not None:
+                await asyncio.to_thread(f.close)
+            async with state._lock:
+                entry.in_flight = max(0, entry.in_flight - 1)
+                if entry.in_flight == 0 and (
+                    entry.downloads_used >= entry.max_downloads
+                    or time.time() >= entry.expires_at
+                ):
+                    removed = state.download_tokens.pop(token, None)
+                    if removed and removed.is_temp_archive:
+                        _cleanup_temp_archive(removed.file_path)
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{entry.filename}"',
+        "Content-Length": str(actual_size),
+        "X-Content-SHA256": entry.sha256,
+        "Cache-Control": "no-store",
+    }
+    return StreamingResponse(
+        _stream_file(),
+        media_type=entry.media_type,
+        headers=headers,
+    )
+
+
+# ===========================================================================
 # Server Startup & Slurm Proxy Registration
 # ===========================================================================
 codex_mcp_app = codex_mcp.http_app(
@@ -806,8 +1635,11 @@ async def setup_run(proxy_url: str, port: int) -> str:
     if mcp_name is None:
         raise ValueError("SLURM_JOB_NAME environment variable is not set.")
 
+    state.listen_port = port
+
     if job_id is not None:
         state.proxy_url = proxy_url
+        state.mcp_name = mcp_name
         hostname, ip_address = get_hostname_and_ip_address()
         mcp_url = f"http://{ip_address}:{port}/mcp"
         lqcd_logger.info(

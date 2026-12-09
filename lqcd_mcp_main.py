@@ -15,7 +15,21 @@ from slurm_mcp_server import slurm_mcp
 # Ceate the main FastMCP app
 lqcd_mcp_main = FastMCP(name="lqcd_mcp_main")
 
-# Get starletee apps from this fastmcp server
+
+def create_lqcd_mcp_main_app(auth_provider=None, extra_middleware=None):
+    """Configure optional FastMCP auth/middleware on lqcd_mcp_main and build its ASGI http_app."""
+    if auth_provider is not None:
+        lqcd_mcp_main.auth = auth_provider
+    if extra_middleware:
+        for mw in extra_middleware:
+            if mw not in lqcd_mcp_main.middleware:
+                lqcd_mcp_main.add_middleware(mw)
+    return lqcd_mcp_main.http_app(
+        path="/", json_response=False, stateless_http=False, transport="http"
+    )
+
+
+# Default unauthenticated ASGI app (for standalone usage; proxy rebuilds with auth when enabled)
 lqcd_mcp_main_app = lqcd_mcp_main.http_app(
     path="/", json_response=False, stateless_http=False, transport="http"
 )

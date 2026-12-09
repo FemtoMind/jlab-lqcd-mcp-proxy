@@ -105,8 +105,28 @@ def fastmcp_version_3() -> bool:
 if fastmcp_version_3() == True:
     lqcd_mcp_settings.is_fastmcp_version_3 = True
 
-from lqcd_mcp_main import lqcd_mcp_main, lqcd_mcp_main_app
-from lqcd_mcp_main import setup_mcp_servers
+# Load OIDC config and user mapping before building MCP app so native MCP OAuth 2.1 can configure routes
+from lqcd_oidc_auth import auth_router, read_oidc_auth_info, load_user_account_mapping
+read_oidc_auth_info()
+load_user_account_mapping()
+
+from lqcd_mcp_main import lqcd_mcp_main, create_lqcd_mcp_main_app, setup_mcp_servers
+from mcp_oauth import (
+    BRIDGE_TOKEN_HEADER,
+    SessionIdentityMiddleware,
+    build_mcp_oauth_provider,
+    get_bridge_token_manager,
+    mount_oauth_well_known_routes,
+)
+
+mcp_oauth_provider = build_mcp_oauth_provider(mount_path="/jlab")
+_protect_cloud_routes = (
+    os.getenv("MCP_OAUTH_PROTECT_CLOUD", "false").lower() == "true"
+)
+lqcd_mcp_main_app = create_lqcd_mcp_main_app(
+    auth_provider=mcp_oauth_provider,
+    extra_middleware=[SessionIdentityMiddleware()] if mcp_oauth_provider else None,
+)
 
 # our own session manager
 from session_manager import lqcd_session_manager
@@ -289,6 +309,8 @@ async def proxy_serve_guide_page(request: Request):
 
 # Mount the main mcp server
 # Something needs to be decided on the path
+if mcp_oauth_provider is not None:
+    mount_oauth_well_known_routes(proxy_app, mcp_oauth_provider, mount_path="/jlab")
 proxy_app.mount("/jlab", lqcd_mcp_main_app)
 
 
@@ -344,12 +366,6 @@ async def get_cloud_server_url(mcp_name: str):
 async def root():
     return {"message": "LQCD MCP FastAPI Dynamic Proxy Server is healthy."}
 
-
-# include the authentication router
-from lqcd_oidc_auth import auth_router
-
-# Read a json file pointed by en env variable
-from lqcd_oidc_auth import read_oidc_auth_info, load_user_account_mapping
 
 # include the auth router
 proxy_app.include_router(auth_router, prefix="", tags=["auth"])
@@ -499,9 +515,61 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
     lqcd_logger.debug(f"Forwarding {request.method} request to {mcp_name} {target_url}")
 
     # Extract context to pass to the backend (e.g., from Proxy Auth)
-    # This will be used to inject user information into the MCP protocol  ***
-    # Need more discussion on this ***
     user_context = {"connection_id": f"id_{mcp_name}", "authenticated_by": "jlab-proxy"}
+    if _protect_cloud_routes:
+        auth_header = request.headers.get("authorization", "")
+        bearer_token = (
+            auth_header[len("Bearer ") :].strip()
+            if auth_header.startswith("Bearer ")
+            else ""
+        )
+        verified_account: str | None = None
+        if bearer_token:
+            if mcp_oauth_provider is not None:
+                access_tok = await mcp_oauth_provider.verify_token(bearer_token)
+                if access_tok and isinstance(access_tok.claims, dict):
+                    verified_account = access_tok.claims.get("local_account")
+            else:
+                from dashboard_auth import get_dashboard_user
+                from fastapi.security import HTTPAuthorizationCredentials
+
+                try:
+                    verified_account = await get_dashboard_user(
+                        request,
+                        HTTPAuthorizationCredentials(
+                            scheme="Bearer", credentials=bearer_token
+                        ),
+                    )
+                except HTTPException:
+                    verified_account = None
+
+        if not verified_account:
+            headers_401 = {"Content-Type": "application/json"}
+            if mcp_oauth_provider is not None:
+                base_origin = (os.getenv("MCP_OAUTH_BASE_URL") or "").strip().rstrip("/")
+                if base_origin:
+                    headers_401["WWW-Authenticate"] = (
+                        f'Bearer resource_metadata="{base_origin}/.well-known/oauth-protected-resource/jlab/"'
+                    )
+            return StreamingResponse(
+                _proxy_error_stream(
+                    "Unauthorized",
+                    "Valid Bearer token required to access backend MCP server.",
+                ),
+                status_code=401,
+                headers=headers_401,
+            )
+
+        if backend_server.owner and verified_account != backend_server.owner:
+            return StreamingResponse(
+                _proxy_error_stream(
+                    "Forbidden",
+                    f"User '{verified_account}' is not the owner of backend '{mcp_name}'.",
+                ),
+                status_code=403,
+                headers={"Content-Type": "application/json"},
+            )
+        user_context["username"] = verified_account
 
     # Handle JSON-RPC Body Injection
     # Make sure to remove host and content-length headers,
@@ -510,6 +578,13 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
     headers = dict(request.headers)
     headers.pop("host", None)
     headers.pop("content-length", None)
+    # Strip any caller-supplied bridge header and inject a fresh proxy-minted one when OAuth is enabled
+    for hk in [k for k in headers if k.lower() == BRIDGE_TOKEN_HEADER.lower()]:
+        headers.pop(hk, None)
+    if mcp_oauth_provider is not None and backend_server.owner:
+        headers[BRIDGE_TOKEN_HEADER] = get_bridge_token_manager().issue_token(
+            mcp_name, backend_server.owner
+        )
 
     forward_content = await request.body()
     if method == "POST":

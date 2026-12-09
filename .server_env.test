@@ -31,6 +31,15 @@ CLIENT_IDLE_CHECK_INTERVAL=60
 LQCDMCP_BACKEND_TOOL_TIMEOUT=300
 # Cache TTL (in seconds) for validated Globus/OIDC tokens on the web dashboard (300s = 10 x 30s refreshes)
 DASHBOARD_TOKEN_CACHE_TTL=300
+# Native MCP OAuth 2.1 (allows direct in-app sign-in from Codex Desktop, VS Code, Claude Desktop, Cursor)
+# Register ${MCP_OAUTH_BASE_URL}/jlab/oauth/callback as an allowed Redirect URI in Globus Auth Console.
+MCP_OAUTH_ENABLED=true
+MCP_OAUTH_BASE_URL=https://hpcdev02.jlab.org:8000
+MCP_OAUTH_REDIRECT_PATH=/oauth/callback
+MCP_OAUTH_REQUIRE_CONSENT=true
+MCP_OAUTH_PROTECT_CLOUD=false
+MCP_OAUTH_STORAGE_DIR=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/oauth_store
+MCP_OAUTH_JWT_SIGNING_KEY=
 # Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode

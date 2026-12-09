@@ -221,6 +221,7 @@ class SlurmMcpServers:
 
     async def remove_slurm_mcp_server(self, mcp_name: str) -> bool:
         """Remove a slurm backend server."""
+        removed = False
         async with self._lock:
             if mcp_name in self.slurm_mcp_servers:
                 jobid = self.slurm_mcp_servers[mcp_name].slurm_job_id
@@ -229,11 +230,19 @@ class SlurmMcpServers:
                 if jobid in self.slurm_mcp_servers_by_jobid:
                     del self.slurm_mcp_servers_by_jobid[jobid]
                 self.save_to_store()
-            return True
-        return False
+                removed = True
+        if removed:
+            try:
+                from mcp_oauth import get_bridge_token_manager
+
+                get_bridge_token_manager().revoke_for_server(mcp_name)
+            except Exception:
+                pass
+        return True
 
     async def remove_slurm_mcp_server_by_jobid(self, jobid: int) -> bool:
         """Remove a slurm backend server by job id."""
+        removed_mcp_name: Optional[str] = None
         async with self._lock:
             if jobid in self.slurm_mcp_servers_by_jobid:
                 mcp_name = self.slurm_mcp_servers_by_jobid[jobid].mcp_name
@@ -242,8 +251,15 @@ class SlurmMcpServers:
                 if mcp_name in self.slurm_mcp_servers:
                     del self.slurm_mcp_servers[mcp_name]
                 self.save_to_store()
-            return True
-        return False
+                removed_mcp_name = mcp_name
+        if removed_mcp_name:
+            try:
+                from mcp_oauth import get_bridge_token_manager
+
+                get_bridge_token_manager().revoke_for_server(removed_mcp_name)
+            except Exception:
+                pass
+        return True
 
     async def get_slurm_mcp_servers_by_owner(
         self, owner: str
@@ -1042,8 +1058,37 @@ async def validate_user(username: str, ctx: ServerContext) -> dict:
 
     lqcd_logger.info("Validating user identity")
 
+    # Fast path: if FastMCP OAuth / MultiAuth already verified the Bearer token,
+    # reuse its verified claims directly (supports both OAuth 2.1 JWTs and raw Globus tokens).
+    try:
+        from fastmcp.server.dependencies import get_access_token
+
+        access_token = get_access_token()
+        if access_token is not None and isinstance(access_token.claims, dict):
+            oauth_account = access_token.claims.get("local_account")
+            oauth_user_id = access_token.claims.get("user_id") or oauth_account or "unknown"
+            oauth_allow_mcp = bool(access_token.claims.get("allow_mcp", False))
+            if oauth_account:
+                await lqcd_session_manager().register(
+                    ctx.session_id, "username", oauth_account
+                )
+                await lqcd_session_manager().register(
+                    ctx.session_id, "allow_mcp", oauth_allow_mcp
+                )
+                lqcd_logger.info(
+                    f"Validated user via FastMCP OAuth/Bearer token: '{oauth_user_id}' -> '{oauth_account}' (allow_mcp={oauth_allow_mcp})."
+                )
+                return {
+                    "user_id": oauth_user_id,
+                    "user_account": oauth_account,
+                    "allow_mcp": oauth_allow_mcp,
+                }
+    except Exception as e:
+        lqcd_logger.debug(f"FastMCP access_token lookup skipped: {e}")
+
     # Retrieve authorization header from request
     user_login = "unknown"
+    local_account = None
     if hasattr(ctx.request_context, "request"):
         # get request from request context
         if ctx.request_context is None:
@@ -2383,8 +2428,22 @@ async def call_backend_tool(
     from fastmcp.client.transports import StreamableHttpTransport
 
     tool_timeout = float(os.getenv("LQCDMCP_BACKEND_TOOL_TIMEOUT", "300"))
+    backend_headers: dict[str, str] = {}
+    if backend_mcp_server.owner:
+        try:
+            from mcp_oauth import BRIDGE_TOKEN_HEADER, get_bridge_token_manager
+
+            backend_headers[BRIDGE_TOKEN_HEADER] = (
+                get_bridge_token_manager().issue_token(
+                    mcp_name, backend_mcp_server.owner
+                )
+            )
+        except Exception as e:
+            lqcd_logger.debug(f"Could not attach bridge token header: {e}")
+
     transport = StreamableHttpTransport(
         url=backend_mcp_server.url,
+        headers=backend_headers or None,
         sse_read_timeout=tool_timeout,
     )
     try:

@@ -10,9 +10,40 @@ Proxy server settings are loaded from `.server_env` (copied from `.server_env.pr
 | `LQCDMCP_BACKEND_TOOL_TIMEOUT` | Proxy & Dashboard (`.server_env`) | `300` | Timeout (in seconds) for `call_backend_tool` and dashboard backend tool execution (`/execute`). |
 | `DASHBOARD_TOKEN_CACHE_TTL` | Web Dashboard (`.server_env`) | `300` | Cache TTL (in seconds) for validated Globus/OIDC bearer tokens in `dashboard_auth.py` (capped by token `exp`; `300s` = 10 × 30s dashboard refreshes). |
 | `CODEX_RUN_WAIT_TIMEOUT` | Codex Backend (`codex_mcp_server.py` Slurm job env or `--wait-timeout`) | `30` | Default seconds `slurm_codex_run` and `slurm_codex_start` wait before returning `status="running"` and letting Codex continue in the background (poll `slurm_codex_status` for progress/final output). |
+| `CODEX_FILE_READ_MAX_BYTES` | Codex Backend (`codex_mcp_server.py`) | `131072` (128 KiB) | Default chunk size (capped at 1 MiB) for `slurm_codex_read_file`. |
+| `CODEX_DOWNLOAD_TTL` | Codex Backend (`codex_mcp_server.py`) | `600` | Default lifetime (seconds, max `3600`) for short-lived download tokens issued by `slurm_codex_prepare_download`. |
+| `CODEX_MAX_DOWNLOAD_BYTES` | Codex Backend (`codex_mcp_server.py`) | `2147483648` (2 GiB) | Max single-file or `.tar.gz` archive size for `slurm_codex_prepare_download` (`0` = unlimited). |
+| `CODEX_STRICT_WORKDIR` | Codex Backend (`codex_mcp_server.py`) | `false` | If `true`, forbids `allow_outside_workdir=True` in `slurm_codex_list_files`, `slurm_codex_read_file`, and `slurm_codex_prepare_download`. |
 | `MCP_USE_JLAB_SLURM` | Proxy (`.server_env`) | `true` | Use JLab production Slurm (`true`) or local test Slurm (`false`). |
 | `LQCDMCP_OIDC_INFO_FILE` | Proxy (`.server_env`) | — | Path to Globus/OIDC settings JSON file. |
 | `LQCDMCP_USERID_MAP_FILE` | Proxy (`.server_env`) | — | Path to OIDC identity → local account mapping JSON file. |
+| `MCP_OAUTH_ENABLED` | Proxy (`.server_env`) | `false` | Enables native MCP OAuth 2.1 (`OAuthProxy` + `MultiAuth`) on `/jlab/` for direct in-app sign-in from Codex Desktop, VS Code, Claude Desktop, Cursor, and Antigravity, while continuing to accept static Globus/OIDC Bearer tokens. |
+| `MCP_OAUTH_BASE_URL` | Proxy (`.server_env`) | — | Public external origin of the proxy (e.g. `https://<proxy-host>:8000`). Required when `MCP_OAUTH_ENABLED=true`. Register `<MCP_OAUTH_BASE_URL>/jlab/oauth/callback` as a Redirect URI in Globus Auth Console. |
+| `MCP_OAUTH_REDIRECT_PATH` | Proxy (`.server_env`) | `/oauth/callback` | Upstream OAuth callback path under `/jlab` (full callback URL: `<MCP_OAUTH_BASE_URL>/jlab<MCP_OAUTH_REDIRECT_PATH>`). |
+| `MCP_OAUTH_REQUIRE_CONSENT` | Proxy (`.server_env`) | `true` | Shows FastMCP's one-time client authorization consent page before redirecting to Globus/OIDC. |
+| `MCP_OAUTH_PROTECT_CLOUD` | Proxy (`.server_env`) | `false` | When `true`, also requires a valid Bearer token (OAuth 2.1 JWT or Globus/OIDC token) matching the server owner on `/cloud/{mcp_name}/...`. |
+| `MCP_OAUTH_STORAGE_DIR` | Proxy (`.server_env`) | `<store_dir>/oauth_store` | Directory for persisting OAuth DCR clients and upstream token mappings across proxy restarts. |
+| `MCP_OAUTH_JWT_SIGNING_KEY` | Proxy (`.server_env`) | auto-derived/persisted | Optional explicit signing key for FastMCP OAuth JWTs. |
+| `MCP_BRIDGE_TOKEN_TTL` | Proxy (`.server_env`) | `3600` | Lifetime (seconds) of short-lived, job-scoped internal bridge tokens (`X-JLab-Bridge-Token`) handed by the proxy to Slurm backend Codex servers so remote `codex exec` can authenticate back to `/jlab/` with `allow_mcp=False`. |
 | `IRI_INTEGRATION` / `IRI_DIR` | Proxy (`.server_env`) | `true` | Enables and locates the mounted IRI Facility API app. |
 | `USE_HTTPS` / `PROXY_CERT_FILE` / `PROXY_KEY_FILE` | Proxy (`.server_env`) | `false` | Enables HTTPS and configures SSL certificate/key paths. |
 | `PROXY_LOG_FILE` / `DEBUG` | Proxy (`.server_env`) | — / `false` | Optional log file path and debug logging toggle. |
+
+## Native Sign-In from Codex Desktop App (MCP OAuth 2.1)
+
+1. In your Globus Auth application console (https://app.globus.org/settings/developers), add the proxy callback URL to **Redirect URLs**:
+   ```
+   https://lqcdmcp.jlab.org:8000/jlab/oauth/callback
+   https://hpcdev02.jlba.org:8000/jlab/oauth/callback
+   ```
+2. In `.server_env`, enable MCP OAuth:
+   ```bash
+   MCP_OAUTH_ENABLED=true
+   MCP_OAUTH_BASE_URL=https://lqcdmcp.jlab.org:8000
+   ```
+3. In your local `~/.codex/config.toml` (Codex Desktop / Codex CLI), point to `/jlab/` with no static token needed:
+   ```toml
+   [mcp_servers.jlab_lqcd]
+   url = "https://lqcdmcp.jlab.org:8000/jlab/"
+   ```
+   Then click **Sign In** in Codex Desktop (or run `codex mcp login jlab_lqcd`). Existing clients using `get_globus_token.sh`, `lqcd_auth_ui.py`, or the Web Dashboard Bearer token continue to work simultaneously via `MultiAuth`.

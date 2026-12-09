@@ -20,6 +20,11 @@ from common_data import OIDCAuthInfo
 __auth_info: OIDCAuthInfo | None = None
 
 
+def get_oidc_auth_info() -> OIDCAuthInfo | None:
+    """Return the loaded OIDCAuthInfo configuration (or None if not loaded)."""
+    return __auth_info
+
+
 # Read a json file pointed by en env variable
 # to get authentication information and convert to OIDCAuthInfo
 def read_oidc_auth_info():
