@@ -34,7 +34,7 @@ Proxy server settings are loaded from `.server_env` (copied from `.server_env.pr
 1. In your Globus Auth application console (https://app.globus.org/settings/developers), add the proxy callback URL to **Redirect URLs**:
    ```
    https://lqcdmcp.jlab.org:8000/jlab/oauth/callback
-   https://hpcdev02.jlba.org:8000/jlab/oauth/callback
+   https://hpcdev02.jlab.org:8000/jlab/oauth/callback
    ```
 2. In `.server_env`, enable MCP OAuth:
    ```bash
@@ -47,3 +47,13 @@ Proxy server settings are loaded from `.server_env` (copied from `.server_env.pr
    url = "https://lqcdmcp.jlab.org:8000/jlab/"
    ```
    Then click **Sign In** in Codex Desktop (or run `codex mcp login jlab_lqcd`). Existing clients using `get_globus_token.sh`, `lqcd_auth_ui.py`, or the Web Dashboard Bearer token continue to work simultaneously via `MultiAuth`.
+
+### Upgrades & Re-Authentication Troubleshooting
+
+- **Preserve `oauth_store` across upgrades:** Registered OAuth Dynamic Client Registration (DCR) `client_id` records, encrypted upstream Globus tokens, and `.jwt_signing_key` live in `MCP_OAUTH_STORAGE_DIR` (default `/usr/local/lqcd_proxy/run/oauth_store`). When upgrading with `install_offline.sh`, the script automatically preserves an existing in-place `oauth_store` or migrates it from `-p <prev_dir>`, `<install_dir>.old`, or `<install_dir>.bak` and enforces `0700`/`0600` permissions.
+- **Recovering from `invalid_client: Invalid client_id` in Codex Desktop:** If `oauth_store` is wiped or reset on the server, Codex Desktop still holds its previously registered `client_id` and refresh token and will fail the handshake with `invalid_client: Invalid client_id`. Because Codex Desktop's Settings UI (**Uninstall** / **Edit**) does not clear stored OAuth credentials or reset the active session's cached error state, clear and re-authenticate via the Codex CLI and start a fresh chat session (or restart Codex Desktop):
+  ```bash
+  /usr/lib/chatgpt/resources/codex mcp logout <server-name>
+  /usr/lib/chatgpt/resources/codex mcp login <server-name>
+  ```
+  (Use `codex mcp logout` / `codex mcp login` if the `codex` binary is already on your `PATH`.)
