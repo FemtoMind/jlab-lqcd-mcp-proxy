@@ -7,13 +7,16 @@
 # Furthermore, this proxy server keeps the session state of connected pairs.
 import argparse
 import asyncio
+import ipaddress
+import socket
 import time
 import json
 import os
 import sys
+from urllib.parse import urlparse
 from fastapi.security import HTTPBearer
 import httpx
-from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi import Depends, FastAPI, Request, Response, HTTPException
 from fastapi.responses import Response, HTMLResponse
 from fastmcp import FastMCP, Context
 from fastmcp.utilities.logging import configure_logging as fastmcp_configure_logging
@@ -119,7 +122,11 @@ from mcp_oauth import (
     mount_oauth_well_known_routes,
 )
 
-mcp_oauth_provider = build_mcp_oauth_provider(mount_path="/jlab")
+try:
+    mcp_oauth_provider = build_mcp_oauth_provider(mount_path="/jlab")
+except RuntimeError as e:
+    lqcd_logger.critical(f"Fatal OAuth configuration error: {e}")
+    sys.exit(1)
 _protect_cloud_routes = (
     os.getenv("MCP_OAUTH_PROTECT_CLOUD", "false").lower() == "true"
 )
@@ -314,12 +321,153 @@ if mcp_oauth_provider is not None:
 proxy_app.mount("/jlab", lqcd_mcp_main_app)
 
 
+# Network allowlists for internal /server management endpoints.
+# - GET/DELETE /server* are restricted strictly to loopback (localhost).
+# - POST /server (Slurm compute-node registration) is restricted to
+#   MCP_REGISTRATION_ALLOWED_CIDRS (defaults to loopback-only when unset).
+_LOOPBACK_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("::1/128"),
+)
+
+
+def _parse_cidr_list(
+    raw_value: str | None,
+    fallback: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    if not raw_value or not raw_value.strip():
+        return fallback
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw_value.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError as e:
+            lqcd_logger.warning(
+                f"Ignoring invalid CIDR '{token}' in MCP_REGISTRATION_ALLOWED_CIDRS: {e}"
+            )
+    if not networks:
+        lqcd_logger.warning(
+            "No valid CIDRs parsed from MCP_REGISTRATION_ALLOWED_CIDRS; falling back to loopback only."
+        )
+        return fallback
+    return tuple(networks)
+
+
+def _normalize_ip(
+    raw_ip: str | None,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw_ip:
+        return None
+    cleaned = raw_ip.strip().strip("[]")
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_ip_allowed(
+    raw_ip: str | None,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    addr = _normalize_ip(raw_ip)
+    if addr is None:
+        return False
+    return any(addr in net for net in networks)
+
+
+_registration_allowed_networks = _parse_cidr_list(
+    os.getenv("MCP_REGISTRATION_ALLOWED_CIDRS"),
+    _LOOPBACK_NETWORKS,
+)
+lqcd_logger.info(
+    "Allowed CIDRs for POST /server registration: %s",
+    ", ".join(str(net) for net in _registration_allowed_networks),
+)
+
+
+def require_localhost(request: Request) -> str:
+    """Restrict internal diagnostic/management endpoints to localhost only."""
+    client_host = request.client.host if request.client else ""
+    if not _is_ip_allowed(client_host, _LOOPBACK_NETWORKS):
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked {request.method} {request.url.path} from non-localhost IP '{client_host}'."
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: endpoint is only accessible from localhost.",
+        )
+    return client_host
+
+
+def require_registration_subnet(request: Request) -> str:
+    """Restrict POST /server registration to configured internal subnets."""
+    client_host = request.client.host if request.client else ""
+    if not _is_ip_allowed(client_host, _registration_allowed_networks):
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked {request.method} {request.url.path} registration from unauthorized IP '{client_host}'."
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: server registration is only allowed from authorized subnets.",
+        )
+    return client_host
+
+
+async def _validate_registration_server_url(server_url: str) -> None:
+    """Ensure registered backend server_url uses http(s) and points to an allowed subnet."""
+    parsed = urlparse(server_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid server_url: must be a valid http or https URL with a host.",
+        )
+
+    host = parsed.hostname
+    resolved_ips: list[str]
+    if _normalize_ip(host) is not None:
+        resolved_ips = [host]
+    else:
+        try:
+            addr_infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+            resolved_ips = list(
+                {
+                    info[4][0]
+                    for info in addr_infos
+                    if info[4] and isinstance(info[4][0], str)
+                }
+            )
+        except socket.gaierror as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid server_url: could not resolve host '{host}': {e}",
+            )
+
+    if not resolved_ips or not all(
+        _is_ip_allowed(ip, _registration_allowed_networks) for ip in resolved_ips
+    ):
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Rejected server_url '{server_url}' (resolved IPs: {resolved_ips}) outside allowed subnets."
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: server_url host must be within the allowed registration subnets.",
+        )
+
+
 # Add some endpoints to the proxy server
 # curl -X 'GET' \
 #   'http://127.0.0.1:8000/server' \
 #   -H 'accept: application/json'
-# Get all backend servers
-@proxy_app.get("/server")
+# Get all backend servers (localhost only)
+@proxy_app.get("/server", dependencies=[Depends(require_localhost)])
 async def get_cloud_servers():
     return await lqcd_mcp_servers.get_all_slurm_mcp_servers()
 
@@ -328,21 +476,26 @@ async def get_cloud_servers():
 #   'http://127.0.0.1:8000/server?mcp_name=test&server_url=http%3A%2F%2F127.0.0.1%3A8123%2Fmcp&owner=chen' \
 #   -H 'accept: application/json' \
 #   -d ''
-# Add a backend server
-@proxy_app.post("/server")
+# Add a backend server (restricted to MCP_REGISTRATION_ALLOWED_CIDRS)
+@proxy_app.post("/server", dependencies=[Depends(require_registration_subnet)])
 async def add_cloud_server(
     mcp_name: str, server_url: str, owner: str, job_id: str, job_name: str
 ):
+    await _validate_registration_server_url(server_url)
+    try:
+        parsed_job_id = int(job_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid job_id: must be an integer.")
     lqcd_logger.info("Adding cloud server: {}".format(mcp_name))
-    await register_cloud_server(mcp_name, server_url, owner, int(job_id), job_name)
+    await register_cloud_server(mcp_name, server_url, owner, parsed_job_id, job_name)
     return {"status": "success"}
 
 
 # curl -X 'DELETE' \
 #   'http://127.0.0.1:8000/server/test' \
 #   -H 'accept: application/json'
-# Delete a backend server
-@proxy_app.delete("/server/{mcp_name}")
+# Delete a backend server (localhost only)
+@proxy_app.delete("/server/{mcp_name}", dependencies=[Depends(require_localhost)])
 async def remove_cloud_server(mcp_name: str):
     await delete_cloud_server(mcp_name)
     return {"status": "success"}
@@ -351,8 +504,8 @@ async def remove_cloud_server(mcp_name: str):
 # curl -X 'GET' \
 #   'http://127.0.0.1:8000/server/test' \
 #   -H 'accept: application/json'
-# Get a backend server
-@proxy_app.get("/server/{mcp_name}")
+# Get a backend server (localhost only)
+@proxy_app.get("/server/{mcp_name}", dependencies=[Depends(require_localhost)])
 async def get_cloud_server_url(mcp_name: str):
     server = await get_cloud_server(mcp_name)
     if server:

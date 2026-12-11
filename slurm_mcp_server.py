@@ -13,7 +13,9 @@
 import argparse
 import base64
 import glob
+import re
 import shlex
+import stat
 import subprocess
 import asyncio
 import json
@@ -54,6 +56,247 @@ if _jlab_slurm:
     lqcd_logger.info("Our slurm mcp service uses Jlab slurm system.")
 else:
     lqcd_logger.info("Our slurm mcp service uses local test slurm system.")
+
+
+# ===========================================================================
+# Security helpers: username/job-name validation, safe file access & SBATCH checks
+# ===========================================================================
+_SAFE_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_JOB_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_MAX_LOG_READ_BYTES = 2 * 1024 * 1024  # 2 MiB cap for reading Slurm log files
+
+_FORBIDDEN_PATH_PREFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            os.path.realpath(p)
+            for p in (
+                "/etc",
+                "/proc",
+                "/sys",
+                "/root",
+                "/boot",
+                "/dev",
+                "/var",
+                "/usr",
+                "/opt",
+                "/bin",
+                "/sbin",
+                "/lib",
+                "/lib64",
+                "/usr/local/lqcd_proxy",
+                os.path.dirname(os.path.abspath(__file__)),
+            )
+            if p
+        }
+    )
+)
+
+_ALLOWED_SHARED_LOG_ROOTS: tuple[str, ...] = (
+    "/tmp",
+    "/scratch",
+    "/work",
+    "/volatile",
+    "/cache",
+    "/farm_out",
+)
+
+
+def _path_is_within(path: str, root: str) -> bool:
+    """Return True if normalized `path` equals or is strictly inside `root`."""
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _is_forbidden_system_path(real_path: str) -> bool:
+    """Return True if `real_path` falls under any protected system or proxy directory."""
+    # Check env-configured secret/store directories dynamically as well
+    dynamic_forbidden = list(_FORBIDDEN_PATH_PREFIXES)
+    for env_key in (
+        "LQCDMCP_OIDC_INFO_FILE",
+        "LQCDMCP_USERID_MAP_FILE",
+        "LQCDMCP_MCP_SERVERS_STORE",
+        "PROXY_CERT_FILE",
+        "PROXY_KEY_FILE",
+        "PROXY_LOG_FILE",
+        "MCP_OAUTH_STORAGE_DIR",
+    ):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            dynamic_forbidden.append(os.path.realpath(val))
+            parent = os.path.dirname(os.path.realpath(val))
+            if parent and parent != "/":
+                dynamic_forbidden.append(parent)
+    return any(_path_is_within(real_path, prefix) for prefix in dynamic_forbidden)
+
+
+def _get_user_allowed_roots(user: str) -> tuple[pwd.struct_passwd, list[str]]:
+    """Lookup local OS user (rejecting root/invalid) and return (pw, allowed_home_roots)."""
+    if not user or not _SAFE_USERNAME_RE.match(user) or user == "root":
+        raise PermissionError(f"Invalid or forbidden local username '{user}'.")
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError as e:
+        raise PermissionError(f"Local OS account '{user}' does not exist.") from e
+    if pw.pw_uid == 0:
+        raise PermissionError("Root account operations are forbidden.")
+    roots = []
+    for candidate in (pw.pw_dir, f"/home/{user}", f"/u/{user}"):
+        if candidate:
+            rp = os.path.realpath(candidate)
+            if rp and rp != "/" and rp not in roots:
+                roots.append(rp)
+    return pw, roots
+
+
+def resolve_safe_user_file(
+    file_path: str,
+    user: str,
+    *,
+    allow_shared_log_roots: bool = False,
+) -> str:
+    """
+    Validate and resolve a user-supplied or Slurm-reported file path before reading it
+    from the proxy host.
+
+    Protects against arbitrary local file read (e.g., /etc/passwd, .server_env,
+    privkey.pem, symlink attacks, or reading another user's files) by enforcing:
+      1. Valid non-root local user account.
+      2. No glob metacharacters in path.
+      3. `~` expanded against the authenticated user's home directory (not proxy's).
+      4. Resolved realpath is NOT inside any forbidden system/proxy directory.
+      5. Resolved realpath is inside the user's home directory (or allowed shared
+         cluster scratch/log roots when reading Slurm job logs).
+      6. Target exists, is a regular file (not FIFO/device/directory), and is owned
+         by `user` (`st_uid == pw.pw_uid`).
+    """
+    raw = (file_path or "").strip()
+    if not raw or any(ch in raw for ch in ("\x00", "*", "?", "[")):
+        raise PermissionError("Invalid file path.")
+
+    pw, home_roots = _get_user_allowed_roots(user)
+
+    # Expand ~ against the authenticated user's home dir, never the proxy service account's
+    if raw == "~":
+        expanded = pw.pw_dir
+    elif raw.startswith("~/"):
+        expanded = os.path.join(pw.pw_dir, raw[2:])
+    elif not os.path.isabs(raw):
+        expanded = os.path.join(pw.pw_dir, raw)
+    else:
+        expanded = raw
+
+    real_path = os.path.realpath(expanded)
+    if _is_forbidden_system_path(real_path):
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked user '{user}' from reading protected path '{real_path}' (requested: '{file_path}')."
+        )
+        raise PermissionError(
+            f"Access denied: path '{file_path}' is inside a protected system or proxy directory."
+        )
+
+    allowed_roots = list(home_roots)
+    if allow_shared_log_roots:
+        for shared in _ALLOWED_SHARED_LOG_ROOTS:
+            allowed_roots.append(os.path.realpath(shared))
+
+    if not any(_path_is_within(real_path, root) for root in allowed_roots):
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked user '{user}' from reading path '{real_path}' outside allowed user directories."
+        )
+        raise PermissionError(
+            f"Access denied: path '{file_path}' must reside within your authorized home directory."
+        )
+
+    try:
+        st = os.lstat(real_path)
+    except OSError as e:
+        raise FileNotFoundError(f"File '{file_path}' does not exist or is inaccessible.") from e
+
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Access denied: '{file_path}' is not a regular file.")
+
+    if st.st_uid != pw.pw_uid:
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked user '{user}' (uid={pw.pw_uid}) from reading '{real_path}' owned by uid={st.st_uid}."
+        )
+        raise PermissionError(
+            f"Access denied: file '{file_path}' is not owned by user '{user}'."
+        )
+
+    return real_path
+
+
+def validate_sbatch_script_directives(job_script: str, user: str) -> None:
+    """
+    Validate `#SBATCH` `--output`/`-o` and `--error`/`-e` directives so jobs cannot
+    point Slurm output files at protected system/proxy paths (e.g., /etc, /usr/local/lqcd_proxy)
+    or another user's home directory.
+    """
+    pw, home_roots = _get_user_allowed_roots(user)
+    allowed_roots = list(home_roots) + [
+        os.path.realpath(r) for r in _ALLOWED_SHARED_LOG_ROOTS
+    ]
+
+    for line in job_script.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("#SBATCH"):
+            continue
+        rest = stripped[len("#SBATCH") :].strip()
+        if not rest:
+            continue
+        try:
+            tokens = shlex.split(rest)
+        except ValueError:
+            tokens = rest.split()
+
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            target_path: str | None = None
+            if tok in ("-o", "--output", "-e", "--error"):
+                if idx + 1 < len(tokens):
+                    target_path = tokens[idx + 1]
+                    idx += 1
+            elif tok.startswith("--output="):
+                target_path = tok.split("=", 1)[1]
+            elif tok.startswith("--error="):
+                target_path = tok.split("=", 1)[1]
+            elif tok.startswith("-o") and len(tok) > 2:
+                target_path = tok[2:]
+            elif tok.startswith("-e") and len(tok) > 2:
+                target_path = tok[2:]
+            idx += 1
+
+            if not target_path:
+                continue
+            target_path = target_path.strip()
+            if target_path == "/dev/null":
+                continue
+
+            # Replace Slurm filename tokens (%j, %u, %x, etc.) with a safe placeholder
+            # solely for path-prefix validation
+            sanitized_target = re.sub(r"%[A-Za-z0-9]+", "slurm_tok", target_path)
+            if not os.path.isabs(sanitized_target):
+                candidate = os.path.normpath(os.path.join(pw.pw_dir, sanitized_target))
+            else:
+                candidate = os.path.normpath(sanitized_target)
+
+            # Resolve symlinks on existing parent components to catch symlink escapes
+            resolved_candidate = os.path.realpath(candidate)
+
+            if _is_forbidden_system_path(resolved_candidate) or not any(
+                _path_is_within(resolved_candidate, root) for root in allowed_roots
+            ):
+                lqcd_logger.warning(
+                    f"SECURITY ALERT: Rejected #SBATCH output/error directive '{target_path}' "
+                    f"(resolved: '{resolved_candidate}') for user '{user}'."
+                )
+                raise ValueError(
+                    f"Forbidden #SBATCH output/error path '{target_path}'. "
+                    "Output paths must target your own home directory or authorized cluster scratch space."
+                )
 
 
 # A class manage slurm backend servers
@@ -721,6 +964,28 @@ $cmd
         self, user: str, gid: int, mcp_name: str, job_script: str
     ) -> str | None:
         """Submit a slurm job."""
+        # Validate user and job name strictly before invoking sbatch
+        try:
+            user_pw, _ = _get_user_allowed_roots(user)
+        except PermissionError as e:
+            lqcd_logger.warning(f"SECURITY ALERT: Blocked Slurm submission: {e}")
+            raise ValueError(str(e)) from e
+
+        if not mcp_name or not _SAFE_JOB_NAME_RE.match(mcp_name):
+            lqcd_logger.warning(
+                f"SECURITY ALERT: Rejected invalid Slurm job name '{mcp_name}' from user '{user}'."
+            )
+            raise ValueError(
+                "Invalid job_name: must contain only letters, digits, '.', '_', or '-' (1-128 chars)."
+            )
+
+        # Validate #SBATCH output/error directives before submission
+        validate_sbatch_script_directives(job_script, user)
+
+        # Always use the authoritative GID from passwd
+        gid = user_pw.pw_gid
+        home_dir = user_pw.pw_dir
+
         # check whether this process is running as root or not
         # if not, check if it is running as the same user as the slurm job
         # if not, use sudo to submit the job
@@ -755,13 +1020,6 @@ $cmd
 
         lqcd_logger.info("User {} and gid {} submitting slurm job".format(user, gid))
         # submit job using --job-name to override the job name in the script
-
-        # get user home directory dynamically
-        try:
-            user_pw = pwd.getpwnam(user)
-            home_dir = user_pw.pw_dir
-        except Exception:
-            home_dir = f"/home/{user}"
 
         # Fallback to /tmp if home_dir is not accessible on this node
         working_dir = home_dir if os.path.isdir(home_dir) else "/tmp"
@@ -947,64 +1205,147 @@ $cmd
         all_jobs.sort(key=sort_key, reverse=True)
         return all_jobs
 
-    async def get_regular_job_logs(
-        self, job_id: int | str, user: str = ""
-    ) -> dict[str, Any]:
-        """Fetch stdout / stderr log contents for a Slurm job."""
-        job_id_str = str(job_id)
-        patterns = [
-            f"slurm-{job_id_str}.out",
-            f"/tmp/slurm-{job_id_str}.out",
-            f"/home/{user}/slurm-{job_id_str}.out" if user else "",
-            f"{os.path.expanduser('~')}/slurm-{job_id_str}.out",
-        ]
-        patterns = [p for p in patterns if p]
-
+    async def get_slurm_job_owner(self, job_id: int | str) -> str | None:
+        """Return the Slurm owner username for a given numeric job ID, or None if unknown."""
+        job_id_str = str(job_id).strip()
+        if not job_id_str.isdigit():
+            return None
         try:
             scontrol_out = await run_slurm_command(
                 ["scontrol", "show", "job", job_id_str]
             )
-            for line in scontrol_out.splitlines():
-                for token in line.split():
-                    if token.startswith("StdOut=") or token.startswith(
-                        "StdErr="
-                    ):
-                        path = token.split("=", 1)[1].strip()
-                        if path and path not in patterns:
-                            patterns.insert(0, path)
+            for token in scontrol_out.split():
+                if token.startswith("UserId="):
+                    raw_user = token.split("=", 1)[1].strip()
+                    owner = raw_user.split("(", 1)[0].strip()
+                    if owner:
+                        return owner
+        except Exception as e:
+            lqcd_logger.debug(f"Could not query scontrol owner for job {job_id_str}: {e}")
+
+        try:
+            sacct_out = await run_slurm_command(
+                ["sacct", f"--job={job_id_str}", "--format=User", "-n", "-P"]
+            )
+            for line in sacct_out.splitlines():
+                owner = line.strip().split("|")[0].strip()
+                if owner:
+                    return owner
+        except Exception as e:
+            lqcd_logger.debug(f"Could not query sacct owner for job {job_id_str}: {e}")
+        return None
+
+    async def get_regular_job_logs(
+        self, job_id: int | str, user: str = ""
+    ) -> dict[str, Any]:
+        """Fetch stdout / stderr log contents for a Slurm job owned by `user`."""
+        job_id_str = str(job_id).strip()
+        if not job_id_str.isdigit():
+            return {
+                "status": "error",
+                "job_id": job_id,
+                "logs": "Invalid job_id: must be numeric.",
+            }
+        if not user:
+            return {
+                "status": "error",
+                "job_id": int(job_id_str),
+                "logs": "Authentication required to read job logs.",
+            }
+
+        # Verify job ownership and inspect StdOut/StdErr from scontrol
+        scontrol_owner: str | None = None
+        candidate_paths: list[str] = []
+        try:
+            scontrol_out = await run_slurm_command(
+                ["scontrol", "show", "job", job_id_str]
+            )
+            for token in scontrol_out.split():
+                if token.startswith("UserId="):
+                    scontrol_owner = token.split("=", 1)[1].strip().split("(", 1)[0].strip()
+                elif token.startswith("StdOut=") or token.startswith("StdErr="):
+                    path = token.split("=", 1)[1].strip()
+                    if path and path != "/dev/null" and path not in candidate_paths:
+                        candidate_paths.append(path)
         except Exception as e:
             lqcd_logger.debug(
                 f"Could not query scontrol for job {job_id_str}: {e}"
             )
 
+        job_owner = scontrol_owner or await self.get_slurm_job_owner(job_id_str)
+        if not job_owner or job_owner != user:
+            lqcd_logger.warning(
+                f"SECURITY ALERT: User '{user}' attempted to read logs for job {job_id_str} owned by '{job_owner}'."
+            )
+            return {
+                "status": "error",
+                "job_id": int(job_id_str),
+                "logs": f"Access denied: job {job_id_str} is not owned by user '{user}'.",
+            }
+
+        try:
+            user_pw, _ = _get_user_allowed_roots(user)
+            user_home = user_pw.pw_dir
+        except PermissionError as e:
+            return {
+                "status": "error",
+                "job_id": int(job_id_str),
+                "logs": str(e),
+            }
+
+        fallback_paths = [
+            os.path.join(user_home, f"slurm-{job_id_str}.out"),
+            os.path.join(user_home, f"slurm-{job_id_str}.log"),
+            os.path.join(user_home, f"mcp_server_{job_id_str}.out"),
+            f"/tmp/slurm-{job_id_str}.out",
+            f"/tmp/mcp_server_{job_id_str}.log",
+        ]
+        for p in fallback_paths:
+            if p not in candidate_paths:
+                candidate_paths.append(p)
+
         found_content = None
         found_path = None
-        for p in patterns:
-            matches = glob.glob(p)
-            if matches:
-                found_path = matches[0]
-                try:
-                    with open(
-                        found_path, "r", encoding="utf-8", errors="replace"
-                    ) as f:
-                        found_content = f.read()
-                    break
-                except Exception:
-                    pass
+        rejected_reason: str | None = None
+        for p in candidate_paths:
+            try:
+                safe_path = resolve_safe_user_file(
+                    p, user, allow_shared_log_roots=True
+                )
+            except FileNotFoundError:
+                continue
+            except PermissionError as e:
+                rejected_reason = str(e)
+                continue
+
+            try:
+                with open(safe_path, "r", encoding="utf-8", errors="replace") as f:
+                    found_content = f.read(_MAX_LOG_READ_BYTES + 1)
+                if len(found_content) > _MAX_LOG_READ_BYTES:
+                    found_content = (
+                        found_content[:_MAX_LOG_READ_BYTES]
+                        + "\n\n... [Truncated at 2 MiB]"
+                    )
+                found_path = safe_path
+                break
+            except Exception:
+                pass
 
         if found_content is None:
+            msg = (
+                rejected_reason
+                if rejected_reason
+                else f"Log file for job {job_id_str} not found or not yet flushed by Slurm."
+            )
             return {
-                "status": "not_found",
-                "job_id": int(job_id_str)
-                if job_id_str.isdigit()
-                else job_id_str,
-                "logs": f"Log file for job {job_id_str} not found or not yet flushed by Slurm.\nChecked locations:\n"
-                + "\n".join(patterns[:5]),
+                "status": "not_found" if not rejected_reason else "error",
+                "job_id": int(job_id_str),
+                "logs": msg,
             }
 
         return {
             "status": "success",
-            "job_id": int(job_id_str) if job_id_str.isdigit() else job_id_str,
+            "job_id": int(job_id_str),
             "path": found_path,
             "logs": found_content,
         }
@@ -1020,41 +1361,18 @@ lqcd_mcp_servers: SlurmMcpServers = lqcd_slurm_manager.mcpservers
 slurm_mcp = FastMCP(name="jlab_lqcd_slurm_mcp")
 
 
-# Velidate access token and map email or other identity
+# Validate access token and map email or other identity
 # to local user account
 @slurm_mcp.tool(
-    description="Validate user identity",
+    description="Validate user identity from the authenticated Bearer/OAuth token.",
     tags={"auth", "token"},
 )
-async def validate_user(username: str, ctx: ServerContext) -> dict:
-    """Returns the authenticated proxy URL and user identity."""
-    sid = ctx.session_id
-
-    # check user name is empty or not. If it is not empty, just use it for test
-    real_username = username.strip()
-    if len(real_username) > 0:
-        allow_mcp = can_user_launch_mcp(real_username)
-        # Need to register local account to session manager
-        await lqcd_session_manager().register(ctx.session_id, "username", username)
-        await lqcd_session_manager().register(ctx.session_id, "allow_mcp", allow_mcp)
-
-        # output some information
-        lqcd_logger.info(
-            "Use provided username {} as local account for test (allow_mcp={}).".format(
-                username, allow_mcp
-            )
+async def validate_user(ctx: ServerContext, username: str = "") -> dict:
+    """Returns the authenticated user identity derived strictly from the verified Bearer/OAuth token."""
+    if username and username.strip():
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Ignoring client-supplied username '{username.strip()}' in validate_user (session={ctx.session_id})."
         )
-        await ctx.info(
-            "Use provided username {} as local account for test (allow_mcp={}).".format(
-                username, allow_mcp
-            )
-        )
-
-        return {
-            "user_id": username,
-            "user_account": username,
-            "allow_mcp": allow_mcp,
-        }
 
     lqcd_logger.info("Validating user identity")
 
@@ -1089,34 +1407,35 @@ async def validate_user(username: str, ctx: ServerContext) -> dict:
     # Retrieve authorization header from request
     user_login = "unknown"
     local_account = None
+    token_valid = False
     if hasattr(ctx.request_context, "request"):
         # get request from request context
         if ctx.request_context is None:
             lqcd_logger.warning("Request context is None")
-            return {"user_id": "unknown", "user_account": "unknown", "allow_mcp": False}
+            return {"user_id": "unknown", "user_account": None, "allow_mcp": False}
 
         req = ctx.request_context.request
         if req is None:
             lqcd_logger.warning("Request is None")
-            return {"user_id": "unknown", "user_account": "unknown", "allow_mcp": False}
+            return {"user_id": "unknown", "user_account": None, "allow_mcp": False}
 
         # get authorization header
         auth_header = req.headers.get("authorization")
         if auth_header is None:
             lqcd_logger.warning("Authorization header is None")
-            return {"user_id": "unknown", "user_account": "unknown", "allow_mcp": False}
+            return {"user_id": "unknown", "user_account": None, "allow_mcp": False}
 
         if not auth_header.startswith("Bearer "):
             lqcd_logger.warning("Authorization header is not Bearer token")
-            return {"user_id": "unknown", "user_account": "unknown", "allow_mcp": False}
+            return {"user_id": "unknown", "user_account": None, "allow_mcp": False}
         else:
             # get token from authorization header
-            token = auth_header.split(" ")[1]
-            lqcd_logger.debug(f"Token: {token}")
+            token = auth_header.split(" ", 1)[1].strip()
             try:
                 # Reuse our existing validation helper
                 valid, user_info = validate_authorized_token(token)
                 if valid and isinstance(user_info, dict):
+                    token_valid = True
                     # OIDC provider may return 'sub', 'email', 'eppn', etc.
                     # We prioritize friendly names if available, but fallback to 'sub'.
                     user_login = (
@@ -1128,14 +1447,17 @@ async def validate_user(username: str, ctx: ServerContext) -> dict:
                     )
                     local_account = map_user_info_to_account(user_info)
                     lqcd_logger.debug(
-                        f"DEBUG: Token validation successful. ID: {user_login}, Mapped Account: {local_account}, Info: {user_info}"
+                        f"DEBUG: Token validation successful. ID: {user_login}, Mapped Account: {local_account}"
                     )
                 else:
                     lqcd_logger.debug(
-                        f"DEBUG: Token validation failed or no user info returned. Info: {user_info}"
+                        "DEBUG: Token validation failed or no user info returned."
                     )
             except Exception as e:
                 lqcd_logger.debug(f"DEBUG: Token validation failed: {e}")
+
+    if not token_valid or user_login == "unknown":
+        return {"user_id": "unknown", "user_account": None, "allow_mcp": False}
 
     # Convert user identity to local account and check permissions
     if local_account is None:
@@ -1863,8 +2185,15 @@ async def launch_mcp_server_on_slurm_or_cloud(
         submission_script = lqcd_slurm_manager.build_slurm_job_script(user, slurm_job)
     elif isinstance(slurm_job, cdata.SlurmMcpScriptFile):
         if slurm_job.local == False:
-            with open(slurm_job.filename, "r") as f:
-                submission_script = f.read()
+            try:
+                safe_script_path = resolve_safe_user_file(slurm_job.filename, user)
+                with open(safe_script_path, "r", encoding="utf-8") as f:
+                    submission_script = f.read()
+            except (PermissionError, FileNotFoundError, OSError) as e:
+                await ctx.error(str(e))
+                lqcd_logger.error(f"Rejected script file '{slurm_job.filename}' for user '{user}': {e}")
+                backend_mcp_server.error_message = str(e)
+                return backend_mcp_server
         else:
             submission_script = slurm_job.content
     else:
@@ -2218,24 +2547,7 @@ async def launch_mcp_server_using_remote_file(
         valid=False,
     )
 
-    # Check file is available and readable
-    if not os.path.exists(script_file):
-        await ctx.error("Script file {} does not exist.".format(script_file))
-        lqcd_logger.error("Script file {} does not exist.".format(script_file))
-        backend_mcp_server.error_message = "Script file {} does not exist.".format(
-            script_file
-        )
-        return backend_mcp_server
-
-    if not os.access(script_file, os.R_OK):
-        await ctx.error("Script file {} is not readable.".format(script_file))
-        lqcd_logger.error("Script file {} is not readable.".format(script_file))
-        backend_mcp_server.error_message = "Script file {} is not readable.".format(
-            script_file
-        )
-        return backend_mcp_server
-
-    # get session id
+    # get session id and enforce authentication + launch permission BEFORE touching the filesystem
     sid = ctx.session_id
 
     # Get user name
@@ -2265,9 +2577,16 @@ async def launch_mcp_server_using_remote_file(
         backend_mcp_server.error_message = err_msg
         return backend_mcp_server
 
-    # Read the script file
-    with open(script_file, "r") as f:
-        submission_script = f.read()
+    # Validate script path is strictly inside the authenticated user's home directory and owned by them
+    try:
+        safe_script_path = resolve_safe_user_file(script_file, user)
+        with open(safe_script_path, "r", encoding="utf-8") as f:
+            submission_script = f.read()
+    except (PermissionError, FileNotFoundError, OSError) as e:
+        await ctx.error(str(e))
+        lqcd_logger.error(f"Rejected script file '{script_file}' for user '{user}': {e}")
+        backend_mcp_server.error_message = str(e)
+        return backend_mcp_server
 
     lqcd_logger.info("User {} is submitting a mcp analysis server.".format(user))
 
@@ -2583,17 +2902,11 @@ async def submit_regular_slurm_job_using_file(
             "message": "Cannot find username associated with this session.",
         }
 
-    if not os.path.exists(script_file):
-        await ctx.error(f"Script file '{script_file}' does not exist.")
-        return {
-            "status": "error",
-            "message": f"Script file '{script_file}' does not exist.",
-        }
-
     try:
-        with open(script_file, "r", encoding="utf-8") as f:
+        safe_script_path = resolve_safe_user_file(script_file, user)
+        with open(safe_script_path, "r", encoding="utf-8") as f:
             submission_script = f.read()
-    except Exception as e:
+    except (PermissionError, FileNotFoundError, OSError) as e:
         await ctx.error(f"Failed to read script file '{script_file}': {e}")
         return {
             "status": "error",
@@ -2650,7 +2963,26 @@ async def cancel_regular_slurm_job(
     job_id: int,
     ctx: Optional[ServerContext] = None,
 ) -> dict[str, Any]:
-    """Cancel a regular Slurm job."""
+    """Cancel a regular Slurm job owned by the authenticated user."""
+    if not ctx:
+        return {"job_id": job_id, "status": "failed", "message": "No server context provided."}
+    user = await lqcd_session_manager().get_resource(ctx.session_id, "username")
+    if not user:
+        await ctx.error("Cannot find username associated with this session.")
+        return {
+            "job_id": job_id,
+            "status": "failed",
+            "message": "Cannot find username associated with this session.",
+        }
+    job_owner = await lqcd_slurm_manager.get_slurm_job_owner(job_id)
+    if not job_owner or job_owner != user:
+        lqcd_logger.warning(
+            f"SECURITY ALERT: User '{user}' attempted to cancel job {job_id} owned by '{job_owner}'."
+        )
+        msg = f"Access denied: job {job_id} is not owned by user '{user}'."
+        await ctx.error(msg)
+        return {"job_id": job_id, "status": "failed", "message": msg}
+
     res = await lqcd_slurm_manager.stop_slurm_job(str(job_id))
     is_success = (
         getattr(res, "status", None)

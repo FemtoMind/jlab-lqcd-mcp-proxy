@@ -25,6 +25,8 @@ Proxy server settings are loaded from `.server_env` (copied from `.server_env.pr
 | `MCP_OAUTH_STORAGE_DIR` | Proxy (`.server_env`) | `<store_dir>/oauth_store` | Directory for persisting OAuth DCR clients and upstream token mappings across proxy restarts. |
 | `MCP_OAUTH_JWT_SIGNING_KEY` | Proxy (`.server_env`) | auto-derived/persisted | Optional explicit signing key for FastMCP OAuth JWTs. |
 | `MCP_BRIDGE_TOKEN_TTL` | Proxy (`.server_env`) | `3600` | Lifetime (seconds) of short-lived, job-scoped internal bridge tokens (`X-JLab-Bridge-Token`) handed by the proxy to Slurm backend Codex servers so remote `codex exec` can authenticate back to `/jlab/` with `allow_mcp=False`. |
+| `MCP_REGISTRATION_ALLOWED_CIDRS` | Proxy (`.server_env`) | `127.0.0.1/32,::1/128` | Comma-separated IP/CIDR allowlist for `POST /server` Slurm backend registration (enforced on both client source IP and `server_url` host). In `.server_env.prod`, set to `127.0.0.1/32,::1/128,129.57.126.0/24`. |
+| `WEB_FETCH_BLOCKED_CIDRS` | Proxy (`web_tools.py`) | `129.57.0.0/16` | Extra comma-separated internal CIDRs blocked from `web_fetch` (in addition to all non-global IPs: loopback, RFC1918 private, link-local/metadata, multicast, reserved). |
 | `IRI_INTEGRATION` / `IRI_DIR` | Proxy (`.server_env`) | `true` | Enables and locates the mounted IRI Facility API app. |
 | `USE_HTTPS` / `PROXY_CERT_FILE` / `PROXY_KEY_FILE` | Proxy (`.server_env`) | `false` | Enables HTTPS and configures SSL certificate/key paths. |
 | `PROXY_LOG_FILE` / `DEBUG` | Proxy (`.server_env`) | — / `false` | Optional log file path and debug logging toggle. |

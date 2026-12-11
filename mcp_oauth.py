@@ -589,24 +589,29 @@ def build_mcp_oauth_provider(mount_path: str = "/jlab") -> Optional[MultiAuth]:
 
     base_origin = (os.getenv("MCP_OAUTH_BASE_URL") or "").strip().rstrip("/")
     if not base_origin:
-        lqcd_logger.error(
+        msg = (
             "MCP_OAUTH_ENABLED=true but MCP_OAUTH_BASE_URL is not set "
-            "(e.g. https://<proxy-host>:8000). Disabling MCP OAuth."
+            "(e.g. https://<proxy-host>:8000). Refusing to start /jlab/ unauthenticated."
         )
-        return None
+        lqcd_logger.error(msg)
+        raise RuntimeError(msg)
 
     oidc_info = get_oidc_auth_info()
     if oidc_info is None:
-        lqcd_logger.error(
-            "MCP_OAUTH_ENABLED=true but OIDC auth info is not loaded. Disabling MCP OAuth."
+        msg = (
+            "MCP_OAUTH_ENABLED=true but OIDC auth info is not loaded. "
+            "Refusing to start /jlab/ unauthenticated."
         )
-        return None
+        lqcd_logger.error(msg)
+        raise RuntimeError(msg)
 
     if not oidc_info.client_id:
-        lqcd_logger.error(
-            "MCP_OAUTH_ENABLED=true but OIDC client_id is empty. Disabling MCP OAuth."
+        msg = (
+            "MCP_OAUTH_ENABLED=true but OIDC client_id is empty. "
+            "Refusing to start /jlab/ unauthenticated."
         )
-        return None
+        lqcd_logger.error(msg)
+        raise RuntimeError(msg)
 
     clean_mount = "/" + mount_path.strip("/") if mount_path.strip("/") else ""
     proxy_base_url = f"{base_origin}{clean_mount}"

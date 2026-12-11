@@ -40,6 +40,8 @@ MCP_OAUTH_REQUIRE_CONSENT=true
 MCP_OAUTH_PROTECT_CLOUD=false
 MCP_OAUTH_STORAGE_DIR=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/oauth_store
 MCP_OAUTH_JWT_SIGNING_KEY=
+# Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
+MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.1/32,::1/128,192.168.86.0/24
 # Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode

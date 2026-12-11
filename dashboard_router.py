@@ -574,15 +574,18 @@ async def launch_dashboard_server(
         if payload.custom_script_content and payload.custom_script_content.strip():
             submission_script = payload.custom_script_content.strip()
         elif payload.run_script and payload.run_script.strip():
-            script_path = os.path.expanduser(payload.run_script.strip())
-            if not os.path.isfile(script_path):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Script file '{payload.run_script}' was not found on the server.",
-                )
+            from slurm_mcp_server import resolve_safe_user_file
+
             try:
+                script_path = resolve_safe_user_file(
+                    payload.run_script.strip(), current_user
+                )
                 with open(script_path, "r", encoding="utf-8", errors="replace") as f:
                     submission_script = f.read().strip()
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e))
+            except FileNotFoundError as e:
+                raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
                 raise HTTPException(
                     status_code=400,
@@ -662,8 +665,17 @@ async def cancel_dashboard_server(
             target_server = await lqcd_mcp_servers.get_slurm_mcp_server(payload.mcp_name)
 
         if not target_server:
-            # If job_id was directly passed, attempt direct slurm cancel
+            # If job_id was directly passed, verify ownership before cancelling
             if payload.job_id:
+                job_owner = await lqcd_slurm_manager.get_slurm_job_owner(payload.job_id)
+                if not job_owner or job_owner != current_user:
+                    lqcd_logger.warning(
+                        f"SECURITY ALERT: User '{current_user}' attempted to cancel job {payload.job_id} owned by '{job_owner}'."
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Permission denied: Job {payload.job_id} is not owned by user '{current_user}'.",
+                    )
                 res = await lqcd_slurm_manager.stop_slurm_job(str(payload.job_id))
                 return {
                     "status": "success",
@@ -707,66 +719,11 @@ async def get_server_logs(
     job_id: int,
     current_user: str = Depends(get_dashboard_user),
 ) -> dict[str, Any]:
-    """Retrieve Slurm output log contents for a specific job."""
+    """Retrieve Slurm output log contents for a specific job owned by the authenticated user."""
     try:
-        patterns = [
-            f"slurm-{job_id}.out",
-            f"slurm-{job_id}.log",
-            f"mcp_server_{job_id}.out",
-            f"/tmp/slurm-{job_id}.out",
-            f"/tmp/mcp_server_{job_id}.log",
-            f"/home/{current_user}/slurm-{job_id}.out",
-            f"/home/{current_user}/mcp_server_{job_id}.out",
-            f"{os.path.expanduser('~')}/slurm-{job_id}.out",
-        ]
+        from slurm_mcp_server import lqcd_slurm_manager
 
-        # Query scontrol to get exact StdOut path assigned by Slurm
-        try:
-            import subprocess
-            proc = subprocess.Popen(
-                ["scontrol", "show", "job", str(job_id)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            proc.wait()
-            if proc.stdout:
-                for line in proc.stdout:
-                    if "StdOut=" in line:
-                        for token in line.split():
-                            if token.startswith("StdOut="):
-                                stdout_file = token.split("=", 1)[1].strip()
-                                if stdout_file and stdout_file not in patterns:
-                                    patterns.insert(0, stdout_file)
-        except Exception as e:
-            lqcd_logger.debug(f"Could not inspect scontrol for job {job_id}: {e}")
-
-        found_content = None
-        found_path = None
-        for p in patterns:
-            matches = glob.glob(p)
-            if matches:
-                found_path = matches[0]
-                try:
-                    with open(found_path, "r", encoding="utf-8", errors="replace") as f:
-                        found_content = f.read()
-                    break
-                except Exception:
-                    pass
-
-        if found_content is None:
-            return {
-                "status": "not_found",
-                "job_id": job_id,
-                "logs": f"Log file for job {job_id} not found or not yet flushed by Slurm.\nChecked locations:\n" + "\n".join(patterns[:5]),
-            }
-
-        return {
-            "status": "success",
-            "job_id": job_id,
-            "path": found_path,
-            "logs": found_content,
-        }
+        return await lqcd_slurm_manager.get_regular_job_logs(job_id, current_user)
     except Exception as e:
         lqcd_logger.error(f"Error reading logs for job {job_id}: {e}")
         return {"status": "error", "job_id": job_id, "logs": f"Error: {str(e)}"}
@@ -868,17 +825,18 @@ async def submit_dashboard_regular_job(
 ) -> dict[str, Any]:
     """Submit a regular Slurm batch job."""
     try:
-        from slurm_mcp_server import lqcd_slurm_manager
+        from slurm_mcp_server import lqcd_slurm_manager, resolve_safe_user_file
 
         script_content = payload.submission_script
         if not script_content and payload.script_file:
-            if not os.path.exists(payload.script_file):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Script file '{payload.script_file}' not found.",
-                )
-            with open(payload.script_file, "r", encoding="utf-8") as f:
-                script_content = f.read()
+            try:
+                safe_path = resolve_safe_user_file(payload.script_file, current_user)
+                with open(safe_path, "r", encoding="utf-8") as f:
+                    script_content = f.read()
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e))
+            except FileNotFoundError as e:
+                raise HTTPException(status_code=400, detail=str(e))
 
         if not script_content:
             raise HTTPException(
@@ -926,6 +884,16 @@ async def cancel_dashboard_regular_job(
     """Cancel a regular Slurm job."""
     try:
         from slurm_mcp_server import lqcd_slurm_manager
+
+        job_owner = await lqcd_slurm_manager.get_slurm_job_owner(payload.job_id)
+        if not job_owner or job_owner != current_user:
+            lqcd_logger.warning(
+                f"SECURITY ALERT: User '{current_user}' attempted to cancel regular job {payload.job_id} owned by '{job_owner}'."
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: Job {payload.job_id} is not owned by user '{current_user}'.",
+            )
 
         stop_res = await lqcd_slurm_manager.stop_slurm_job(str(payload.job_id))
         is_success = (

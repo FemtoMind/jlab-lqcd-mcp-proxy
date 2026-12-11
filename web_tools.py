@@ -1,10 +1,83 @@
 # Web search and page fetch utilities for JLab LQCD MCP Proxy
 import html
+import ipaddress
 import json
+import os
 import re
+import socket
 import urllib.parse
 import urllib.request
 from typing import Any
+
+_MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB max response size
+
+
+def _load_blocked_fetch_networks() -> tuple[
+    ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+]:
+    """Load extra internal CIDRs blocked from web_fetch (defaults to JLab 129.57.0.0/16)."""
+    raw = os.getenv("WEB_FETCH_BLOCKED_CIDRS", "129.57.0.0/16")
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(tok, strict=False))
+        except ValueError:
+            pass
+    return tuple(nets)
+
+
+def _validate_public_web_url(url: str) -> str:
+    """
+    Validate that `url` uses http/https and resolves strictly to public, globally routable
+    IP addresses (blocking localhost, RFC1918 private networks, cloud metadata 169.254.169.254,
+    link-local, multicast, and internal JLab CIDRs).
+    """
+    clean_url = (url or "").strip()
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            f"Invalid URL '{clean_url}': must be an http:// or https:// URL with a hostname."
+        )
+
+    host = parsed.hostname.strip("[]")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve hostname '{host}': {e}") from e
+
+    resolved_ips = {info[4][0] for info in addr_infos if info[4] and isinstance(info[4][0], str)}
+    if not resolved_ips:
+        raise ValueError(f"Could not resolve hostname '{host}' to any IP address.")
+
+    extra_blocked = _load_blocked_fetch_networks()
+    for raw_ip in resolved_ips:
+        cleaned = raw_ip.split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError as e:
+            raise ValueError(f"Invalid resolved IP '{raw_ip}' for '{host}'.") from e
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        # Block all non-global addresses (loopback, private, link-local/metadata, reserved, multicast, unspecified)
+        if not addr.is_global or any(addr in net for net in extra_blocked):
+            raise PermissionError(
+                f"Blocked SSRF attempt: '{host}' resolves to restricted/internal IP '{addr}'."
+            )
+
+    return clean_url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against SSRF rules before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_web_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def duckduckgo_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
@@ -83,12 +156,13 @@ def duckduckgo_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
 
 def fetch_web_page(url: str, max_chars: int = 4000) -> str:
     """
-    Fetch and clean a web page content, stripping HTML tags, scripts, and styles.
-    Returns cleaned markdown/text.
+    Fetch and clean a public web page content, stripping HTML tags, scripts, and styles.
+    Blocks localhost, private/link-local/metadata, and internal JLab IPs (including redirects).
     """
-    clean_url = url.strip()
-    if not clean_url.startswith(("http://", "https://")):
-        return f"Error: Invalid URL scheme for '{clean_url}'. Must begin with http:// or https://"
+    try:
+        clean_url = _validate_public_web_url(url)
+    except (ValueError, PermissionError) as e:
+        return f"Error: {e}"
 
     req = urllib.request.Request(
         clean_url,
@@ -101,9 +175,10 @@ def fetch_web_page(url: str, max_chars: int = 4000) -> str:
         },
     )
 
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
+        with opener.open(req, timeout=15) as resp:
+            raw_text = resp.read(_MAX_FETCH_BYTES).decode("utf-8", errors="replace")
     except Exception as e:
         return f"Error fetching {clean_url}: {e}"
 
