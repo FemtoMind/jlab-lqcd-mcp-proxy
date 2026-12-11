@@ -21,8 +21,17 @@ USE_HTTPS=true
 #PROXY_KEY_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/key-auth-files/key.pem
 PROXY_CERT_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/key-auth-files/fullchain.pem
 PROXY_KEY_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/key-auth-files/privkey.pem
-# Log file
-# PROXY_LOG_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy/server.log
+# Log files
+# PROXY_LOG_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/server.log
+SECURITY_LOG_FILE=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/security.log
+# Rate limiting & burst detection (set limit to 0 to disable)
+SECURITY_RATE_LIMIT_REQUESTS=120
+SECURITY_RATE_LIMIT_WINDOW_SECONDS=60
+SECURITY_AUTH_FAIL_MAX=15
+SECURITY_AUTH_FAIL_WINDOW_SECONDS=60
+SECURITY_AUTH_FAIL_BLOCK_SECONDS=300
+SECURITY_SLURM_MAX_SUBMISSIONS=20
+SECURITY_SLURM_WINDOW_SECONDS=300
 # Client IDLE timeout to close the connection (in seconds)
 CLIENT_IDLE_TIMEOUT=3600
 # Frequency to check for idle clients (in seconds)
@@ -41,7 +50,7 @@ MCP_OAUTH_PROTECT_CLOUD=false
 MCP_OAUTH_STORAGE_DIR=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/oauth_store
 MCP_OAUTH_JWT_SIGNING_KEY=
 # Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
-MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.1/32,::1/128,192.168.86.0/24
+MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.0/8,::1/128,192.168.86.0/24
 # Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode

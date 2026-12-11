@@ -612,46 +612,18 @@ async def verify_local_account(proxy_url: str, token: str, insecure: bool) -> bo
         f"\n[bold blue]Verifying local account mapping on proxy...[/bold blue]"
     )
     try:
-        client_args: dict[str, Any] = {
-            "url": f"{proxy_url}/jlab",
-            "headers": {"Authorization": f"Bearer {token}"},
-        }
-
-        if insecure:
-
-            def _insecure_httpx_client_factory(
-                headers: dict[str, str] | None = None,
-                timeout: httpx.Timeout | None = None,
-                auth: httpx.Auth | None = None,
-                **kwargs,
-            ) -> httpx.AsyncClient:
-                kwargs.setdefault("follow_redirects", True)
-                if timeout is None and not kwargs.get("timeout"):
-                    timeout = httpx.Timeout(30.0, read=300.0)
-                return httpx.AsyncClient(
-                    verify=False, headers=headers, timeout=timeout, auth=auth, **kwargs
+        whoami_url = f"{proxy_url.rstrip('/')}/auth/whoami"
+        async with httpx.AsyncClient(verify=not insecure, timeout=30.0) as http_client:
+            resp = await http_client.get(
+                whoami_url,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code != 200:
+                console.print(
+                    f"[bold red]❌ Token verification failed (HTTP {resp.status_code}): {resp.text}[/bold red]"
                 )
-
-            client_args["httpx_client_factory"] = _insecure_httpx_client_factory
-
-        async with AsyncExitStack() as stack:
-            transport = StreamableHttpTransport(**client_args)
-            client = await stack.enter_async_context(Client(transport))
-
-            result = await client.call_tool("validate_user", {"username": ""})
-
-            # FastMCP v3 returns data mapping or content list. we can check content explicitly
-            # Assuming tool returned json-string or dict inside contents
-
-            user_info = None
-            if hasattr(result, "content") and len(result.content) > 0:
-                first_item = result.content[0]
-                if isinstance(first_item, TextContent):
-                    user_info = json.loads(first_item.text)
-            elif isinstance(result, dict):
-                user_info = result
-            elif hasattr(result, "data"):
-                user_info = result.data
+                return False
+            user_info = resp.json()
 
             if isinstance(user_info, dict):
                 user_id = user_info.get("user_id") or "unknown"
@@ -671,7 +643,7 @@ async def verify_local_account(proxy_url: str, token: str, insecure: bool) -> bo
                     return True
             else:
                 console.print(
-                    f"[bold red]❌ Received unexpected mapping response format from proxy: {result}[/bold red]"
+                    f"[bold red]❌ Received unexpected mapping response format from proxy: {user_info}[/bold red]"
                 )
                 return False
 

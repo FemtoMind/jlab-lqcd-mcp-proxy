@@ -607,28 +607,31 @@ class LQCDMCPClient:
             lqcd_logger.error(f"Error connecting to proxy server: {self.proxy_mcp_url}")
             raise e
 
-        # call proxy server to verify connection and get local account info
-        # if we just do test without authentication (access_token is None), pass username
-        if not access_token is None:
-            tool_args = {"username": ""}
-        else:
-            tool_args = {"username": _client_process_owner()}
+        # Verify Bearer token and local account mapping via authenticated REST endpoint
+        # (validate_user is no longer exposed as an MCP tool; SessionIdentityMiddleware
+        # binds verified OAuth/Bearer tokens automatically on /jlab/).
+        if not access_token:
+            await self.proxy_client.close()
+            raise Exception("Access token is required to authenticate with the proxy.")
 
-        result = await self.proxy_client.call_tool("validate_user", tool_args)
+        do_verify = not (self._https_connect and self._server_self_signed_cert)
+        async with httpx.AsyncClient(verify=do_verify, timeout=30.0) as http_client:
+            whoami_res = await http_client.get(
+                f"{self.proxy_url.rstrip('/')}/auth/whoami",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if whoami_res.status_code != 200:
+                lqcd_logger.error(
+                    f"Proxy authentication failed (HTTP {whoami_res.status_code}): {whoami_res.text}"
+                )
+                await self.proxy_client.close()
+                raise Exception(f"Proxy authentication failed (HTTP {whoami_res.status_code}).")
+            user_info = whoami_res.json()
 
-        lqcd_logger.info(f"User access token: {access_token}")
+        lqcd_logger.debug(f"Connected to Proxy. User Info: {user_info}")
 
-        lqcd_logger.debug(f"Connected to Proxy. User Info: {result}")
-
-        user_info_content = result.content[0]
-        if isinstance(user_info_content, TextContent):
-            user_info_json = user_info_content.text
-        else:
-            user_info_json = "{}"
-
-        user_info = json.loads(user_info_json)
-        user_account = user_info.get("user_account", "unknown")
-        user_id = user_info.get("user_id", "unknown")
+        user_account = user_info.get("user_account") or "unknown"
+        user_id = user_info.get("user_id") or "unknown"
         lqcd_logger.info(f"✅ Connected to Proxy as user id: {user_id}")
         lqcd_logger.info(f"✅ Connected to Proxy as local user: {user_account}")
         if user_account == "unknown":

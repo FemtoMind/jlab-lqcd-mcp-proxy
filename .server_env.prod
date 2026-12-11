@@ -21,8 +21,18 @@ USE_HTTPS=true
 #PROXY_KEY_FILE=/usr/local/lqcd_proxy/jlab-lqcd-mcp-proxy/key-auth-files/key.pem
 PROXY_CERT_FILE=/usr/local/lqcd_proxy/certificate/fullchain.pem
 PROXY_KEY_FILE=/usr/local/lqcd_proxy/certificate/privkey.pem
-# Log file
+# Log files
 PROXY_LOG_FILE=/usr/local/lqcd_proxy/logs/server.log
+# Dedicated Splunk-ready JSON Lines security event log
+SECURITY_LOG_FILE=/usr/local/lqcd_proxy/logs/security.log
+# Rate limiting & burst detection (set limit to 0 to disable)
+SECURITY_RATE_LIMIT_REQUESTS=120
+SECURITY_RATE_LIMIT_WINDOW_SECONDS=60
+SECURITY_AUTH_FAIL_MAX=15
+SECURITY_AUTH_FAIL_WINDOW_SECONDS=60
+SECURITY_AUTH_FAIL_BLOCK_SECONDS=300
+SECURITY_SLURM_MAX_SUBMISSIONS=20
+SECURITY_SLURM_WINDOW_SECONDS=300
 # Timeout (in seconds) when the proxy or dashboard executes a tool on a backend MCP server
 LQCDMCP_BACKEND_TOOL_TIMEOUT=300
 # Cache TTL (in seconds) for validated Globus/OIDC tokens on the web dashboard (300s = 10 x 30s refreshes)
@@ -38,7 +48,7 @@ MCP_OAUTH_STORAGE_DIR=/usr/local/lqcd_proxy/run/oauth_store
 MCP_OAUTH_JWT_SIGNING_KEY=
 # Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
 # Defaults to loopback-only if unset; add additional JLab compute subnets comma-separated if needed.
-MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.1/32,::1/128,129.57.126.0/24
+MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.0/8,::1/128,129.57.126.0/24
 # Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode

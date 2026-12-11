@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from fastapi.security import HTTPBearer
 import httpx
 from fastapi import Depends, FastAPI, Request, Response, HTTPException
-from fastapi.responses import Response, HTMLResponse
+from fastapi.responses import Response, HTMLResponse, JSONResponse
 from fastmcp import FastMCP, Context
 from fastmcp.utilities.logging import configure_logging as fastmcp_configure_logging
 from fastmcp.server.middleware import MiddlewareContext
@@ -30,6 +30,14 @@ from uvicorn.config import LOGGING_CONFIG
 # Our own logger
 import logging
 from lqcd_logger import lqcd_logger, setup_lqcd_file_logger, is_logging_to_file
+from security_logger import (
+    is_suspicious_path,
+    log_security_event,
+    reset_request_context,
+    security_rate_limiter,
+    set_request_context,
+    setup_security_logger,
+)
 
 # Global settings
 import lqcd_mcp_settings
@@ -42,6 +50,10 @@ _env_file_path = load_server_env(override=True)
 log_file_name = os.getenv("PROXY_LOG_FILE")
 if log_file_name:
     setup_lqcd_file_logger(log_file_name)
+
+# initialize dedicated security.log (JSON Lines for Splunk) and reload rate limits from .server_env
+setup_security_logger()
+security_rate_limiter.reload_config()
 
 if _env_file_path:
     lqcd_logger.info(f"Loaded .server_env from: {_env_file_path}")
@@ -126,6 +138,12 @@ try:
     mcp_oauth_provider = build_mcp_oauth_provider(mount_path="/jlab")
 except RuntimeError as e:
     lqcd_logger.critical(f"Fatal OAuth configuration error: {e}")
+    log_security_event(
+        "oauth_startup_failure",
+        f"Fatal OAuth configuration error: {e}",
+        severity="CRITICAL",
+        action="startup_aborted",
+    )
     sys.exit(1)
 _protect_cloud_routes = (
     os.getenv("MCP_OAUTH_PROTECT_CLOUD", "false").lower() == "true"
@@ -326,7 +344,7 @@ proxy_app.mount("/jlab", lqcd_mcp_main_app)
 # - POST /server (Slurm compute-node registration) is restricted to
 #   MCP_REGISTRATION_ALLOWED_CIDRS (defaults to loopback-only when unset).
 _LOOPBACK_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
-    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
 )
 
@@ -383,10 +401,14 @@ def _is_ip_allowed(
     return any(addr in net for net in networks)
 
 
-_registration_allowed_networks = _parse_cidr_list(
+_parsed_registration_networks = _parse_cidr_list(
     os.getenv("MCP_REGISTRATION_ALLOWED_CIDRS"),
     _LOOPBACK_NETWORKS,
 )
+# Always allow local loopback (127.0.0.0/8, ::1/128) in addition to configured subnets
+_registration_allowed_networks: tuple[
+    ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+] = tuple(dict.fromkeys((*_LOOPBACK_NETWORKS, *_parsed_registration_networks)))
 lqcd_logger.info(
     "Allowed CIDRs for POST /server registration: %s",
     ", ".join(str(net) for net in _registration_allowed_networks),
@@ -397,8 +419,17 @@ def require_localhost(request: Request) -> str:
     """Restrict internal diagnostic/management endpoints to localhost only."""
     client_host = request.client.host if request.client else ""
     if not _is_ip_allowed(client_host, _LOOPBACK_NETWORKS):
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Blocked {request.method} {request.url.path} from non-localhost IP '{client_host}'."
+        detail = f"Blocked {request.method} {request.url.path} from non-localhost IP '{client_host}'."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_server_mgmt",
+            detail,
+            severity="MEDIUM",
+            action="blocked",
+            client_ip=client_host,
+            method=request.method,
+            path=request.url.path,
+            status_code=403,
         )
         raise HTTPException(
             status_code=403,
@@ -411,8 +442,17 @@ def require_registration_subnet(request: Request) -> str:
     """Restrict POST /server registration to configured internal subnets."""
     client_host = request.client.host if request.client else ""
     if not _is_ip_allowed(client_host, _registration_allowed_networks):
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Blocked {request.method} {request.url.path} registration from unauthorized IP '{client_host}'."
+        detail = f"Blocked {request.method} {request.url.path} registration from unauthorized IP '{client_host}'."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_server_registration",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            client_ip=client_host,
+            method=request.method,
+            path=request.url.path,
+            status_code=403,
         )
         raise HTTPException(
             status_code=403,
@@ -453,8 +493,15 @@ async def _validate_registration_server_url(server_url: str) -> None:
     if not resolved_ips or not all(
         _is_ip_allowed(ip, _registration_allowed_networks) for ip in resolved_ips
     ):
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Rejected server_url '{server_url}' (resolved IPs: {resolved_ips}) outside allowed subnets."
+        detail = f"Rejected server_url '{server_url}' (resolved IPs: {resolved_ips}) outside allowed subnets."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_server_registration",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            status_code=403,
+            metadata={"server_url": server_url, "resolved_ips": resolved_ips},
         )
         raise HTTPException(
             status_code=403,
@@ -567,63 +614,111 @@ async def request_middleware(request: Request, call_next):
     lqcd_logger.debug(
         f"-> Request: {request.method} {request.url.path} from {client_host}"
     )
-    if request.method == "DELETE":
+
+    # Bind request context for downstream security event logging
+    req_ctx_tokens = set_request_context(
+        client_host, request.method, request.url.path
+    )
+    try:
+        # Enforce per-IP HTTP rate limiting & active auth-burst cooldown blocks
+        if request.url.path != "/metrics":
+            allowed, retry_after, limit_reason = security_rate_limiter.check_http_request(
+                client_host, request.method, request.url.path
+            )
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "Too Many Requests", "detail": limit_reason},
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            if is_suspicious_path(request.url.path, str(request.url.query)):
+                log_security_event(
+                    "suspicious_path_probe",
+                    f"Suspicious scanner/probe path requested: {request.method} {request.url.path}",
+                    severity="MEDIUM",
+                    action="detected",
+                    client_ip=client_host,
+                    method=request.method,
+                    path=request.url.path,
+                )
+
+        if request.method == "DELETE":
+            lqcd_logger.info(
+                f"-> DELETE Request: {request.method} {request.url.path} from {client_host}"
+            )
+
+            lqcd_logger.debug(f"Headers: {dict(request.headers)}")
+            lqcd_logger.debug(f"Query Params: {dict(request.query_params)}")
+            lqcd_logger.debug(f"Cookies: {request.cookies}")
+
+            session_id = get_session_id_from_request(request)
+            lqcd_logger.info(f"session id from request: {session_id}")
+
+            # Client disconnects from cloud server
+            if request.url.path.startswith("/cloud"):
+                lqcd_logger.info(f"Client disconnects from backend server")
+                if session_id:
+                    lqcd_logger.info(
+                        f"Cleaning up cloud server data for session id: {session_id}"
+                    )
+                    await lqcd_session_manager().cleanup(session_id)
+            elif request.url.path.startswith("/jlab"):
+                lqcd_logger.info(f"Client disconnects from jlab proxy server")
+                if session_id and await lqcd_session_manager().session_exists(session_id):
+                    lqcd_logger.info(
+                        f"Cleaning up jlab proxy server data for session id: {session_id}"
+                    )
+                    await lqcd_session_manager().cleanup(session_id)
+
+        # Process the request
+        has_error = False
+        try:
+            response = await call_next(request)
+        except asyncio.CancelledError:
+            lqcd_logger.error("Request cancelled")
+            response = Response("Request cancelled", status_code=499)
+            has_error = True
+        except Exception as e:
+            lqcd_logger.error("Request failed: {}".format(e))
+            response = Response("Request failed", status_code=500)
+            has_error = True
+
+        process_time = time.time() - start_time
+
+        # Track 401/403 authentication & authorization failures for Splunk + burst blocking
+        if response.status_code in (401, 403):
+            if response.status_code == 401:
+                log_security_event(
+                    "auth_failure",
+                    f"Unauthorized request ({response.status_code}) to {request.method} {request.url.path}",
+                    severity="LOW",
+                    action="rejected",
+                    client_ip=client_host,
+                    method=request.method,
+                    path=request.url.path,
+                    status_code=401,
+                )
+            security_rate_limiter.record_auth_failure(
+                client_host, request.method, request.url.path, response.status_code
+            )
+
+        # Log response details
         lqcd_logger.info(
-            f"-> DELETE Request: {request.method} {request.url.path} from {client_host}"
+            f"<- Response: {request.method} {request.url.path} returned {response.status_code} in {process_time:.4f}s"
         )
 
-        lqcd_logger.debug(f"Headers: {dict(request.headers)}")
-        lqcd_logger.debug(f"Query Params: {dict(request.query_params)}")
-        lqcd_logger.debug(f"Cookies: {request.cookies}")
-
-        session_id = get_session_id_from_request(request)
-        lqcd_logger.info(f"session id from request: {session_id}")
-
-        # Client disconnects from cloud server
-        if request.url.path.startswith("/cloud"):
-            lqcd_logger.info(f"Client disconnects from backend server")
-            if session_id:
-                lqcd_logger.info(
-                    f"Cleaning up cloud server data for session id: {session_id}"
-                )
-                await lqcd_session_manager().cleanup(session_id)
-        elif request.url.path.startswith("/jlab"):
-            lqcd_logger.info(f"Client disconnects from jlab proxy server")
+        if has_error:
+            session_id = get_session_id_from_request(request)
             if session_id and await lqcd_session_manager().session_exists(session_id):
                 lqcd_logger.info(
                     f"Cleaning up jlab proxy server data for session id: {session_id}"
                 )
                 await lqcd_session_manager().cleanup(session_id)
 
-    # Process the request
-    has_error = False
-    try:
-        response = await call_next(request)
-    except asyncio.CancelledError:
-        lqcd_logger.error("Request cancelled")
-        response = Response("Request cancelled", status_code=499)
-        has_error = True
-    except Exception as e:
-        lqcd_logger.error("Request failed: {}".format(e))
-        response = Response("Request failed", status_code=500)
-        has_error = True
-
-    process_time = time.time() - start_time
-
-    # Log response details
-    lqcd_logger.info(
-        f"<- Response: {request.method} {request.url.path} returned {response.status_code} in {process_time:.4f}s"
-    )
-
-    if has_error:
-        session_id = get_session_id_from_request(request)
-        if session_id and await lqcd_session_manager().session_exists(session_id):
-            lqcd_logger.info(
-                f"Cleaning up jlab proxy server data for session id: {session_id}"
-            )
-            await lqcd_session_manager().cleanup(session_id)
-
-    return response
+        return response
+    finally:
+        reset_request_context(req_ctx_tokens)
 
 
 # generate a error reporting stream used to construct StreamingResponse
@@ -714,6 +809,17 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
             )
 
         if backend_server.owner and verified_account != backend_server.owner:
+            detail = f"User '{verified_account}' is not the owner of backend '{mcp_name}' (owner: '{backend_server.owner}')."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "unauthorized_cloud_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=verified_account,
+                status_code=403,
+                metadata={"mcp_name": mcp_name, "owner": backend_server.owner},
+            )
             return StreamingResponse(
                 _proxy_error_stream(
                     "Forbidden",

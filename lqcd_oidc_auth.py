@@ -498,3 +498,49 @@ async def introspect_token(token: str = Body(..., embed=True)):
                 lqcd_logger.warning(f"Failed to query provider introspection endpoint: {e}")
 
     return response_data
+
+
+@auth_router.get("/auth/whoami")
+async def auth_whoami(request: Request):
+    """
+    Read-only authenticated endpoint returning the verified OIDC/Globus identity
+    and its mapped local Slurm account for the presented Bearer token.
+    Replaces the removed `validate_user` MCP tool for CLI client verification.
+    """
+    auth_header = request.headers.get("authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization header with Bearer token is required.",
+        )
+
+    token = auth_header[len("Bearer ") :].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Empty Bearer token.")
+
+    valid, user_info = validate_authorized_token(token)
+    if not valid or not isinstance(user_info, dict):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired Bearer token.",
+        )
+
+    user_login = (
+        user_info.get("email")
+        or user_info.get("preferred_username")
+        or user_info.get("sub")
+        or user_info.get("login")
+        or "unknown"
+    )
+    local_account = map_user_info_to_account(user_info)
+    if local_account is None and user_login != "unknown":
+        local_account = get_local_account(user_login)
+
+    allow_mcp = can_user_launch_mcp(user_login) or (
+        can_user_launch_mcp(local_account) if local_account else False
+    )
+    return {
+        "user_id": user_login,
+        "user_account": local_account,
+        "allow_mcp": allow_mcp,
+    }

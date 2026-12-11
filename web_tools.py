@@ -9,6 +9,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from lqcd_logger import lqcd_logger
+from security_logger import log_security_event
+
 _MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB max response size
 
 
@@ -65,6 +68,15 @@ def _validate_public_web_url(url: str) -> str:
             addr = addr.ipv4_mapped
         # Block all non-global addresses (loopback, private, link-local/metadata, reserved, multicast, unspecified)
         if not addr.is_global or any(addr in net for net in extra_blocked):
+            detail = f"Blocked SSRF attempt in web_fetch: '{host}' resolves to restricted/internal IP '{addr}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "web_fetch_ssrf_blocked",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                metadata={"url": clean_url, "host": host, "resolved_ip": str(addr)},
+            )
             raise PermissionError(
                 f"Blocked SSRF attempt: '{host}' resolves to restricted/internal IP '{addr}'."
             )

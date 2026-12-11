@@ -993,8 +993,8 @@ python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
               </tr>
               <tr>
                 <td><strong>🔒 Auth & Session</strong></td>
-                <td><code>validate_user</code><br><code>get_backend_url</code></td>
-                <td>Verify OIDC/Globus identities, map to local accounts, and resolve dynamic backend routing URLs.</td>
+                <td><code>get_backend_url</code></td>
+                <td>Resolve dynamic backend routing URLs (user authentication &amp; local account binding are enforced automatically via HTTP OAuth 2.1 / Bearer middleware).</td>
               </tr>
             </tbody>
           </table>

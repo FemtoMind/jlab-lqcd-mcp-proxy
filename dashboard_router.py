@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from lqcd_logger import lqcd_logger
+from security_logger import log_security_event
 from dashboard_auth import get_dashboard_user, get_dashboard_auth_manager, security_bearer
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import Security
@@ -549,8 +550,15 @@ async def launch_dashboard_server(
 
         # Check MCP launch permission
         if not can_user_launch_mcp(current_user):
-            lqcd_logger.warning(
-                f"SECURITY ALERT: Dashboard user '{current_user}' attempted unauthorized MCP server launch."
+            detail = f"Dashboard user '{current_user}' attempted unauthorized MCP server launch."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "unauthorized_mcp_launch",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=current_user,
+                status_code=403,
             )
             raise HTTPException(
                 status_code=403,
@@ -669,8 +677,16 @@ async def cancel_dashboard_server(
             if payload.job_id:
                 job_owner = await lqcd_slurm_manager.get_slurm_job_owner(payload.job_id)
                 if not job_owner or job_owner != current_user:
-                    lqcd_logger.warning(
-                        f"SECURITY ALERT: User '{current_user}' attempted to cancel job {payload.job_id} owned by '{job_owner}'."
+                    detail = f"User '{current_user}' attempted to cancel job {payload.job_id} owned by '{job_owner}'."
+                    lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+                    log_security_event(
+                        "cross_user_job_access",
+                        detail,
+                        severity="HIGH",
+                        action="blocked",
+                        user=current_user,
+                        status_code=403,
+                        metadata={"job_id": payload.job_id, "job_owner": job_owner, "operation": "dashboard_cancel_server"},
                     )
                     raise HTTPException(
                         status_code=403,
@@ -887,8 +903,16 @@ async def cancel_dashboard_regular_job(
 
         job_owner = await lqcd_slurm_manager.get_slurm_job_owner(payload.job_id)
         if not job_owner or job_owner != current_user:
-            lqcd_logger.warning(
-                f"SECURITY ALERT: User '{current_user}' attempted to cancel regular job {payload.job_id} owned by '{job_owner}'."
+            detail = f"User '{current_user}' attempted to cancel regular job {payload.job_id} owned by '{job_owner}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "cross_user_job_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=current_user,
+                status_code=403,
+                metadata={"job_id": payload.job_id, "job_owner": job_owner, "operation": "dashboard_cancel_regular_job"},
             )
             raise HTTPException(
                 status_code=403,

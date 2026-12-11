@@ -250,13 +250,15 @@ async def slurm_dashboard(ctx: ServerContext) -> str:
 
     user = await lqcd_session_manager().get_resource(sid, "username")
     if user is None:
-        # Call validate_user tool
-        from slurm_mcp_server import validate_user
-        await validate_user(username="", ctx=ctx)
+        # Resolve strictly from verified Bearer/OAuth token (never trust client-supplied username)
+        from slurm_mcp_server import bind_session_user_from_context
+        await bind_session_user_from_context(ctx)
         user = await lqcd_session_manager().get_resource(sid, "username")
 
-    if user is None:
-        user = "unknown"
+    if not user or user == "unknown":
+        msg = "Authentication required: could not map your verified token to a local Slurm account."
+        await ctx.error(msg)
+        return msg
 
     from dashboard_auth import get_dashboard_auth_manager
     ticket = await get_dashboard_auth_manager().create_ticket(user, sid)

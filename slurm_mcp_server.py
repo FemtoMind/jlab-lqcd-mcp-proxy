@@ -30,6 +30,7 @@ import pwd
 from typing import Optional, Any
 from pydantic import Field
 from lqcd_logger import lqcd_logger
+from security_logger import log_security_event, security_rate_limiter
 import common_data as cdata
 
 # our own session manager
@@ -189,8 +190,15 @@ def resolve_safe_user_file(
 
     real_path = os.path.realpath(expanded)
     if _is_forbidden_system_path(real_path):
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Blocked user '{user}' from reading protected path '{real_path}' (requested: '{file_path}')."
+        detail = f"Blocked user '{user}' from reading protected path '{real_path}' (requested: '{file_path}')."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "forbidden_file_read",
+            detail,
+            severity="CRITICAL",
+            action="blocked",
+            user=user,
+            metadata={"requested_path": file_path, "resolved_path": real_path},
         )
         raise PermissionError(
             f"Access denied: path '{file_path}' is inside a protected system or proxy directory."
@@ -202,8 +210,15 @@ def resolve_safe_user_file(
             allowed_roots.append(os.path.realpath(shared))
 
     if not any(_path_is_within(real_path, root) for root in allowed_roots):
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Blocked user '{user}' from reading path '{real_path}' outside allowed user directories."
+        detail = f"Blocked user '{user}' from reading path '{real_path}' outside allowed user directories."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "forbidden_file_read",
+            detail,
+            severity="CRITICAL",
+            action="blocked",
+            user=user,
+            metadata={"requested_path": file_path, "resolved_path": real_path},
         )
         raise PermissionError(
             f"Access denied: path '{file_path}' must reside within your authorized home directory."
@@ -218,8 +233,20 @@ def resolve_safe_user_file(
         raise PermissionError(f"Access denied: '{file_path}' is not a regular file.")
 
     if st.st_uid != pw.pw_uid:
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Blocked user '{user}' (uid={pw.pw_uid}) from reading '{real_path}' owned by uid={st.st_uid}."
+        detail = f"Blocked user '{user}' (uid={pw.pw_uid}) from reading '{real_path}' owned by uid={st.st_uid}."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "forbidden_file_read",
+            detail,
+            severity="CRITICAL",
+            action="blocked",
+            user=user,
+            metadata={
+                "requested_path": file_path,
+                "resolved_path": real_path,
+                "file_uid": st.st_uid,
+                "user_uid": pw.pw_uid,
+            },
         )
         raise PermissionError(
             f"Access denied: file '{file_path}' is not owned by user '{user}'."
@@ -289,9 +316,21 @@ def validate_sbatch_script_directives(job_script: str, user: str) -> None:
             if _is_forbidden_system_path(resolved_candidate) or not any(
                 _path_is_within(resolved_candidate, root) for root in allowed_roots
             ):
-                lqcd_logger.warning(
-                    f"SECURITY ALERT: Rejected #SBATCH output/error directive '{target_path}' "
+                detail = (
+                    f"Rejected #SBATCH output/error directive '{target_path}' "
                     f"(resolved: '{resolved_candidate}') for user '{user}'."
+                )
+                lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+                log_security_event(
+                    "forbidden_sbatch_directive",
+                    detail,
+                    severity="HIGH",
+                    action="blocked",
+                    user=user,
+                    metadata={
+                        "directive_path": target_path,
+                        "resolved_path": resolved_candidate,
+                    },
                 )
                 raise ValueError(
                     f"Forbidden #SBATCH output/error path '{target_path}'. "
@@ -968,12 +1007,28 @@ $cmd
         try:
             user_pw, _ = _get_user_allowed_roots(user)
         except PermissionError as e:
-            lqcd_logger.warning(f"SECURITY ALERT: Blocked Slurm submission: {e}")
+            detail = f"Blocked Slurm submission: {e}"
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "invalid_slurm_submission",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=user,
+                metadata={"job_name": mcp_name},
+            )
             raise ValueError(str(e)) from e
 
         if not mcp_name or not _SAFE_JOB_NAME_RE.match(mcp_name):
-            lqcd_logger.warning(
-                f"SECURITY ALERT: Rejected invalid Slurm job name '{mcp_name}' from user '{user}'."
+            detail = f"Rejected invalid Slurm job name '{mcp_name}' from user '{user}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "invalid_slurm_submission",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=user,
+                metadata={"job_name": mcp_name},
             )
             raise ValueError(
                 "Invalid job_name: must contain only letters, digits, '.', '_', or '-' (1-128 chars)."
@@ -981,6 +1036,16 @@ $cmd
 
         # Validate #SBATCH output/error directives before submission
         validate_sbatch_script_directives(job_script, user)
+
+        # Enforce per-user Slurm submission rate limit (logs slurm_submission_burst to security.log)
+        slurm_allowed, retry_after = security_rate_limiter.check_slurm_submission(
+            user, mcp_name
+        )
+        if not slurm_allowed:
+            raise ValueError(
+                f"Slurm job submission rate limit exceeded for user '{user}'. "
+                f"Please wait {retry_after}s before submitting more jobs."
+            )
 
         # Always use the authoritative GID from passwd
         gid = user_pw.pw_gid
@@ -1274,8 +1339,15 @@ $cmd
 
         job_owner = scontrol_owner or await self.get_slurm_job_owner(job_id_str)
         if not job_owner or job_owner != user:
-            lqcd_logger.warning(
-                f"SECURITY ALERT: User '{user}' attempted to read logs for job {job_id_str} owned by '{job_owner}'."
+            detail = f"User '{user}' attempted to read logs for job {job_id_str} owned by '{job_owner}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "cross_user_job_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=user,
+                metadata={"job_id": job_id_str, "job_owner": job_owner, "operation": "read_logs"},
             )
             return {
                 "status": "error",
@@ -1361,20 +1433,12 @@ lqcd_mcp_servers: SlurmMcpServers = lqcd_slurm_manager.mcpservers
 slurm_mcp = FastMCP(name="jlab_lqcd_slurm_mcp")
 
 
-# Validate access token and map email or other identity
-# to local user account
-@slurm_mcp.tool(
-    description="Validate user identity from the authenticated Bearer/OAuth token.",
-    tags={"auth", "token"},
-)
-async def validate_user(ctx: ServerContext, username: str = "") -> dict:
-    """Returns the authenticated user identity derived strictly from the verified Bearer/OAuth token."""
-    if username and username.strip():
-        lqcd_logger.warning(
-            f"SECURITY ALERT: Ignoring client-supplied username '{username.strip()}' in validate_user (session={ctx.session_id})."
-        )
-
-    lqcd_logger.info("Validating user identity")
+# Internal helper (NOT exposed as an MCP tool): bind verified Bearer/OAuth
+# identity to the current MCP session when SessionIdentityMiddleware has not
+# already populated it.
+async def bind_session_user_from_context(ctx: ServerContext) -> dict:
+    """Resolve and bind the authenticated user identity strictly from the verified Bearer/OAuth token."""
+    lqcd_logger.info("Validating user identity from authenticated request context")
 
     # Fast path: if FastMCP OAuth / MultiAuth already verified the Bearer token,
     # reuse its verified claims directly (supports both OAuth 2.1 JWTs and raw Globus tokens).
@@ -2030,6 +2094,14 @@ async def submit_mcp_server_as_slurm_job(
         lqcd_logger.warning(
             f"SECURITY ALERT: Unauthorized MCP server launch attempt by user '{user}' in session {ctx.session_id}."
         )
+        log_security_event(
+            "unauthorized_mcp_launch",
+            f"Unauthorized MCP server launch attempt by user '{user}' (allow_mcp=False).",
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"session_id": ctx.session_id},
+        )
         await ctx.error(err_msg)
         backend_mcp_server.error_message = err_msg
         return backend_mcp_server
@@ -2165,6 +2237,14 @@ async def launch_mcp_server_on_slurm_or_cloud(
         )
         lqcd_logger.warning(
             f"SECURITY ALERT: Unauthorized MCP server launch attempt by user '{user}' in session {sid}."
+        )
+        log_security_event(
+            "unauthorized_mcp_launch",
+            f"Unauthorized MCP server launch attempt by user '{user}' (allow_mcp=False).",
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"session_id": sid},
         )
         await ctx.error(err_msg)
         backend_mcp_server.error_message = err_msg
@@ -2427,6 +2507,14 @@ async def launch_mcp_server_script_on_slurm(
         lqcd_logger.warning(
             f"SECURITY ALERT: Unauthorized MCP server launch attempt by user '{user}' in session {sid}."
         )
+        log_security_event(
+            "unauthorized_mcp_launch",
+            f"Unauthorized MCP server launch attempt by user '{user}' (allow_mcp=False).",
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"session_id": sid},
+        )
         await ctx.error(err_msg)
         backend_mcp_server.error_message = err_msg
         return backend_mcp_server
@@ -2572,6 +2660,14 @@ async def launch_mcp_server_using_remote_file(
         )
         lqcd_logger.warning(
             f"SECURITY ALERT: Unauthorized MCP server launch attempt by user '{user}' in session {sid}."
+        )
+        log_security_event(
+            "unauthorized_mcp_launch",
+            f"Unauthorized MCP server launch attempt by user '{user}' (allow_mcp=False).",
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"session_id": sid},
         )
         await ctx.error(err_msg)
         backend_mcp_server.error_message = err_msg
@@ -2976,8 +3072,15 @@ async def cancel_regular_slurm_job(
         }
     job_owner = await lqcd_slurm_manager.get_slurm_job_owner(job_id)
     if not job_owner or job_owner != user:
-        lqcd_logger.warning(
-            f"SECURITY ALERT: User '{user}' attempted to cancel job {job_id} owned by '{job_owner}'."
+        detail = f"User '{user}' attempted to cancel job {job_id} owned by '{job_owner}'."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "cross_user_job_access",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"job_id": job_id, "job_owner": job_owner, "operation": "cancel_job"},
         )
         msg = f"Access denied: job {job_id} is not owned by user '{user}'."
         await ctx.error(msg)
