@@ -50,9 +50,34 @@ Proxy server settings are loaded from `.server_env` (copied from `.server_env.pr
    ```
    Then click **Sign In** in Codex Desktop (or run `codex mcp login jlab_lqcd`). Existing clients using `get_globus_token.sh`, `lqcd_auth_ui.py`, or the Web Dashboard Bearer token continue to work simultaneously via `MultiAuth`.
 
+## Native Sign-In from Antigravity IDE / CLI (MCP OAuth 2.1)
+
+Antigravity supports native MCP OAuth 2.1 via Client ID Metadata Documents (CIMD, `https://antigravity.google/oauth/client-metadata.json`) against `/jlab/`.
+
+1. Configure the server in `~/.gemini/config/mcp_config.json` (which `~/.gemini/antigravity/mcp_config.json` symlinks to; `~/.gemini/antigravity-ide/mcp_config.json` is legacy and unused) with no static `headers` required:
+   ```json
+   {
+       "mcpServers": {
+           "lqcd-mcp-proxy": {
+               "serverUrl": "https://lqcdmcp.jlab.org:8000/jlab/"
+           }
+       }
+   }
+   ```
+   (Use `https://hpcdev02.jlab.org:8000/jlab/` when connecting to a local development proxy.)
+2. Authenticate using the `agy` CLI:
+   - **For Antigravity IDE** (which runs `agy --hub --app_data_dir=antigravity` and stores OAuth tokens separately from the default CLI directory in `~/.gemini/antigravity/mcp_oauth_tokens.json`):
+     ```bash
+     agy --app_data_dir=antigravity
+     ```
+     Inside `agy`, run `/mcp`, highlight `lqcd-mcp-proxy`, press `Enter` (or `→`), select **Authenticate**, and complete the browser sign-in flow. Then click **Refresh** in Antigravity IDE's MCP Servers panel (or run `Ctrl+Shift+P` → **Developer: Reload Window**).
+   - **For Antigravity CLI (`agy`)**: run `agy`, then `/mcp` → select `lqcd-mcp-proxy` → **Authenticate** (stores tokens in `~/.gemini/antigravity-cli/mcp_oauth_tokens.json`).
+   - Note: Because Antigravity IDE and Antigravity CLI use separate `app_data_dir` directories, authenticating in plain `agy` does not automatically authenticate Antigravity IDE unless you run `agy --app_data_dir=antigravity` (or copy `~/.gemini/antigravity-cli/mcp_oauth_tokens.json` to `~/.gemini/antigravity/mcp_oauth_tokens.json`).
+
 ### Upgrades & Re-Authentication Troubleshooting
 
-- **Preserve `oauth_store` across upgrades:** Registered OAuth Dynamic Client Registration (DCR) `client_id` records, encrypted upstream Globus tokens, and `.jwt_signing_key` live in `MCP_OAUTH_STORAGE_DIR` (default `/usr/local/lqcd_proxy/run/oauth_store`). When upgrading with `install_offline.sh`, the script automatically preserves an existing in-place `oauth_store` or migrates it from `-p <prev_dir>`, `<install_dir>.old`, or `<install_dir>.bak` and enforces `0700`/`0600` permissions.
+- **Preserve `oauth_store` across upgrades:** Registered OAuth DCR/CIMD `client_id` records, encrypted upstream Globus tokens, and `.jwt_signing_key` live in `MCP_OAUTH_STORAGE_DIR` (default `/usr/local/lqcd_proxy/run/oauth_store`). When upgrading with `install_offline.sh`, the script automatically preserves an existing in-place `oauth_store` or migrates it from `-p <prev_dir>`, `<install_dir>.old`, or `<install_dir>.bak` and enforces `0700`/`0600` permissions.
+- **CIMD key sanitization (`FileTreeV1*SanitizationStrategy`):** `mcp_oauth.py` enables FastMCP's V1 key and collection sanitization strategies on `FileTreeStore` so URL-based CIMD client IDs (such as Antigravity's `https://antigravity.google/oauth/client-metadata.json`) are stored safely on disk. When upgrading from an earlier unsanitized `oauth_store`, previously registered DCR clients (such as Codex Desktop) will need a one-time re-authentication.
 - **Recovering from `invalid_client: Invalid client_id` in Codex Desktop:** If `oauth_store` is wiped or reset on the server, Codex Desktop still holds its previously registered `client_id` and refresh token and will fail the handshake with `invalid_client: Invalid client_id`. Because Codex Desktop's Settings UI (**Uninstall** / **Edit**) does not clear stored OAuth credentials or reset the active session's cached error state, clear and re-authenticate via the Codex CLI and start a fresh chat session (or restart Codex Desktop):
   ```bash
   /usr/lib/chatgpt/resources/codex mcp logout <server-name>

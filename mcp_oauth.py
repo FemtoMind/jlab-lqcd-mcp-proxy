@@ -521,7 +521,11 @@ def _resolve_oauth_storage(storage_dir: Optional[str]):
             storage_dir = str(Path(__file__).resolve().parent / ".oauth_store")
 
     try:
-        from key_value.aio.stores.filetree import FileTreeStore
+        from key_value.aio.stores.filetree import (
+            FileTreeStore,
+            FileTreeV1CollectionSanitizationStrategy,
+            FileTreeV1KeySanitizationStrategy,
+        )
 
         target = Path(storage_dir)
         target.mkdir(parents=True, exist_ok=True)
@@ -529,7 +533,17 @@ def _resolve_oauth_storage(storage_dir: Optional[str]):
             os.chmod(target, 0o700)
         except OSError:
             pass
-        return FileTreeStore(data_directory=target, auto_create=True), target
+        return (
+            FileTreeStore(
+                data_directory=target,
+                key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(target),
+                collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(
+                    target
+                ),
+                auto_create=True,
+            ),
+            target,
+        )
     except Exception as e:
         lqcd_logger.warning(
             f"Persistent OAuth FileTreeStore unavailable ({e}); using in-memory OAuth storage."
