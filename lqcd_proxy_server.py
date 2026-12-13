@@ -146,7 +146,7 @@ except RuntimeError as e:
     )
     sys.exit(1)
 _protect_cloud_routes = (
-    os.getenv("MCP_OAUTH_PROTECT_CLOUD", "false").lower() == "true"
+    os.getenv("MCP_OAUTH_PROTECT_CLOUD", "true").lower() == "true"
 )
 lqcd_mcp_main_app = create_lqcd_mcp_main_app(
     auth_provider=mcp_oauth_provider,
@@ -739,31 +739,10 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
     from starlette.background import BackgroundTask
     from fastapi.responses import StreamingResponse
 
-    # Resolve backend endpoint
-    lqcd_logger.debug(f"Resolving backend endpoint for {mcp_name}")
-    backend_server: SlurmMcpServer | None = await get_cloud_server(mcp_name)
-    if not backend_server:
-        lqcd_logger.error(f"Backend '{mcp_name}' not found")
-        return StreamingResponse(
-            _proxy_error_stream("Backend not found", "Backend not found"),
-            status_code=404,
-            headers={"Content-Type": "application/json"},
-        )
-
-    # The full URL for the backend
-    backend_url = backend_server.url.rstrip("/") if backend_server.url else ""
-    if path:
-        if backend_url.endswith(f"/{path}"):
-            target_url = backend_url
-        else:
-            target_url = f"{backend_url}/{path}" if backend_url else ""
-    else:
-        target_url = backend_url
-
-    lqcd_logger.debug(f"Forwarding {request.method} request to {mcp_name} {target_url}")
-
-    # Extract context to pass to the backend (e.g., from Proxy Auth)
+    # Authenticate BEFORE looking up backend_server so unauthenticated callers
+    # always receive 401 and cannot enumerate running backend names (401 vs 404).
     user_context = {"connection_id": f"id_{mcp_name}", "authenticated_by": "jlab-proxy"}
+    verified_account: str | None = None
     if _protect_cloud_routes:
         auth_header = request.headers.get("authorization", "")
         bearer_token = (
@@ -771,7 +750,6 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
             if auth_header.startswith("Bearer ")
             else ""
         )
-        verified_account: str | None = None
         if bearer_token:
             if mcp_oauth_provider is not None:
                 access_tok = await mcp_oauth_provider.verify_token(bearer_token)
@@ -808,6 +786,18 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
                 headers=headers_401,
             )
 
+    # Resolve backend endpoint
+    lqcd_logger.debug(f"Resolving backend endpoint for {mcp_name}")
+    backend_server: SlurmMcpServer | None = await get_cloud_server(mcp_name)
+    if not backend_server:
+        lqcd_logger.error(f"Backend '{mcp_name}' not found")
+        return StreamingResponse(
+            _proxy_error_stream("Backend not found", "Backend not found"),
+            status_code=404,
+            headers={"Content-Type": "application/json"},
+        )
+
+    if _protect_cloud_routes and verified_account is not None:
         if backend_server.owner and verified_account != backend_server.owner:
             detail = f"User '{verified_account}' is not the owner of backend '{mcp_name}' (owner: '{backend_server.owner}')."
             lqcd_logger.warning(f"SECURITY ALERT: {detail}")
@@ -829,6 +819,18 @@ async def mcp_proxy_route(mcp_name: str, path: str, request: Request):
                 headers={"Content-Type": "application/json"},
             )
         user_context["username"] = verified_account
+
+    # The full URL for the backend
+    backend_url = backend_server.url.rstrip("/") if backend_server.url else ""
+    if path:
+        if backend_url.endswith(f"/{path}"):
+            target_url = backend_url
+        else:
+            target_url = f"{backend_url}/{path}" if backend_url else ""
+    else:
+        target_url = backend_url
+
+    lqcd_logger.debug(f"Forwarding {request.method} request to {mcp_name} {target_url}")
 
     # Handle JSON-RPC Body Injection
     # Make sure to remove host and content-length headers,

@@ -49,7 +49,10 @@ BRIDGE_TOKEN_HEADER: str = "X-JLab-Bridge-Token"
 
 # File transfer configuration defaults
 DEFAULT_READ_MAX_BYTES: int = int(os.getenv("CODEX_FILE_READ_MAX_BYTES", str(128 * 1024)))
-MAX_READ_BYTES_CAP: int = 1024 * 1024  # 1 MiB hard cap per MCP read call
+MAX_READ_BYTES_CAP: int = 5 * 1024 * 1024  # 5 MiB hard cap per MCP read call
+ENABLE_HTTP_DOWNLOAD: bool = (
+    os.getenv("CODEX_ENABLE_HTTP_DOWNLOAD", "false").lower() == "true"
+)
 DEFAULT_DOWNLOAD_TTL: int = int(os.getenv("CODEX_DOWNLOAD_TTL", "600"))  # 10 minutes
 MAX_DOWNLOAD_TTL: int = 3600  # 1 hour max
 DEFAULT_MAX_DOWNLOAD_BYTES: int = int(
@@ -1371,10 +1374,9 @@ async def slurm_codex_list_files(
 @codex_mcp.tool(
     description=(
         "Read a file directly from the remote Slurm compute node without invoking the Codex LLM. "
-        "Best for small text/code/log files (< ~100 KB) or inspecting file chunks; supports 'auto' (UTF-8 for text, "
-        "base64 for binary), 'utf-8', or 'base64' encoding, plus offset/max_bytes chunking (up to 1 MiB per call). "
-        "For large files, plots, binaries, or directories, use 'slurm_codex_prepare_download' instead so file bytes "
-        "do not enter the LLM context window."
+        "Best for text/code/log files or inspecting file chunks; supports 'auto' (UTF-8 for text, "
+        "base64 for binary), 'utf-8', or 'base64' encoding, plus offset/max_bytes chunking (up to 5 MiB per call). "
+        "For larger files or directories, use Globus Transfer."
     )
 )
 async def slurm_codex_read_file(
@@ -1390,7 +1392,7 @@ async def slurm_codex_read_file(
         raise FileNotFoundError(f"Remote file does not exist: {target}")
     if not target.is_file():
         raise IsADirectoryError(
-            f"Remote path '{target}' is not a regular file. Use 'slurm_codex_list_files' or 'slurm_codex_prepare_download'."
+            f"Remote path '{target}' is not a regular file. Use 'slurm_codex_list_files' to inspect directories."
         )
 
     clamped_offset = max(0, int(offset))
@@ -1405,15 +1407,6 @@ async def slurm_codex_read_file(
     )
 
 
-@codex_mcp.tool(
-    description=(
-        "Stage one or more files or directories on the remote Slurm compute node for direct streaming HTTP download "
-        "to the user's local machine (e.g., via curl), keeping file bytes completely out of the LLM context window. "
-        "A single regular file is streamed directly unless compress=True; multiple paths or directories are bundled "
-        "into a temporary .tar.gz archive. Returns a short-lived, token-protected download URL through the LQCD MCP "
-        "proxy, SHA-256 checksum, and a ready-to-run curl command."
-    )
-)
 async def slurm_codex_prepare_download(
     paths: Union[str, list[str]],
     archive_name: Optional[str] = None,
@@ -1423,6 +1416,11 @@ async def slurm_codex_prepare_download(
     allow_outside_workdir: bool = False,
 ) -> dict[str, Any]:
     """Prepare a short-lived, token-protected streaming HTTP download for remote files or directories."""
+    if not ENABLE_HTTP_DOWNLOAD:
+        raise RuntimeError(
+            "slurm_codex_prepare_download is currently disabled. "
+            "Use slurm_codex_read_file (up to 5 MiB) or Globus Transfer for large files."
+        )
     raw_paths = _normalize_path_list(paths)
     if not raw_paths:
         raise ValueError("At least one remote file or directory path must be provided.")
@@ -1541,9 +1539,28 @@ async def slurm_codex_prepare_download(
     }
 
 
+if ENABLE_HTTP_DOWNLOAD:
+    codex_mcp.tool(
+        description=(
+            "Stage one or more files or directories on the remote Slurm compute node for direct streaming HTTP download "
+            "to the user's local machine (e.g., via curl), keeping file bytes completely out of the LLM context window. "
+            "A single regular file is streamed directly unless compress=True; multiple paths or directories are bundled "
+            "into a temporary .tar.gz archive. Returns a short-lived, token-protected download URL through the LQCD MCP "
+            "proxy, SHA-256 checksum, and a ready-to-run curl command."
+        )
+    )(slurm_codex_prepare_download)
+
+
 @codex_mcp.custom_route("/mcp/download/{token}", methods=["GET"])
 async def download_staged_file(request: Request) -> Response:
     """Stream a staged file or archive prepared by slurm_codex_prepare_download."""
+    if not ENABLE_HTTP_DOWNLOAD:
+        return JSONResponse(
+            {
+                "error": "Direct HTTP file downloads are currently disabled. Use Globus Transfer for large files."
+            },
+            status_code=403,
+        )
     token = request.path_params.get("token", "")
     now = time.time()
 
