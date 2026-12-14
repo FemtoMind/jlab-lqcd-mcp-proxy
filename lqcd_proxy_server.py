@@ -254,13 +254,13 @@ async def proxy_app_lifespan(app):
                 pass
 
 
-# Initialize FastAPI app (disable public Swagger/OpenAPI docs when DEBUG=false)
+# Initialize FastAPI app (always disable public Swagger/ReDoc/OpenAPI endpoints)
 proxy_app = FastAPI(
     title="Jefferson Lab LQCD MCP FastAPI Dynamic Proxy Server",
     lifespan=proxy_app_lifespan,
-    docs_url="/docs" if _debug else None,
-    redoc_url="/redoc" if _debug else None,
-    openapi_url="/openapi.json" if _debug else None,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 security = HTTPBearer()
 
@@ -779,7 +779,7 @@ async def get_cloud_server_url(mcp_name: str):
 # Health check
 @proxy_app.get("/")
 async def root():
-    return {"message": "LQCD MCP FastAPI Dynamic Proxy Server is healthy."}
+    return {"message": "Server is healthy."}
 
 
 # include the auth router
@@ -1161,6 +1161,13 @@ if _iri_integration:
 
     app_main = importlib.import_module("app.main")
     iri_app = app_main.APP
+
+    # Ensure mounted IRI app does not re-expose root /docs, /redoc, or /openapi.json
+    iri_app.router.routes[:] = [
+        r
+        for r in iri_app.router.routes
+        if getattr(r, "path", None) not in ("/docs", "/redoc", "/openapi.json")
+    ]
 
     proxy_app.mount("/", iri_app)
 
