@@ -1589,11 +1589,47 @@ async def _get_backend_server_by_name(mcp_name: str) -> cdata.SlurmMcpServer:
 
 # Get the backend serve url by mcp name
 @slurm_mcp.tool(
-    description="Get the backend serve url by mcp name",
+    description="Get the backend serve url by mcp name (owner only)",
     tags={"slurm", "Jlab"},
 )
-async def get_backend_url(mcp_name: str) -> cdata.SlurmMcpServer:
-    return await _get_backend_server_by_name(mcp_name)
+async def get_backend_url(mcp_name: str, ctx: ServerContext) -> cdata.SlurmMcpServer:
+    user = await lqcd_session_manager().get_resource(ctx.session_id, "username")
+    if not user:
+        await ctx.error("Cannot find username associated with this session.")
+        return cdata.SlurmMcpServer(
+            mcp_name=mcp_name,
+            url="",
+            owner="",
+            slurm_job_id=-1,
+            slurm_job_name=mcp_name,
+            slurm_job_state="UNKNOWN",
+            error_message="Authentication required.",
+            valid=False,
+        )
+    server = await _get_backend_server_by_name(mcp_name)
+    if server.valid and server.owner and server.owner != user:
+        detail = f"User '{user}' attempted to access backend URL for '{mcp_name}' owned by '{server.owner}'."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_cloud_access",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"mcp_name": mcp_name, "owner": server.owner, "operation": "get_backend_url"},
+        )
+        await ctx.error(f"Permission denied: you are not the owner of MCP server '{mcp_name}'.")
+        return cdata.SlurmMcpServer(
+            mcp_name=mcp_name,
+            url="",
+            owner="",
+            slurm_job_id=-1,
+            slurm_job_name=mcp_name,
+            slurm_job_state="UNKNOWN",
+            error_message=f"Permission denied: you are not the owner of MCP server '{mcp_name}'.",
+            valid=False,
+        )
+    return server
 
 
 # Greeting users
@@ -2729,13 +2765,32 @@ async def launch_mcp_server_using_remote_file(
     tags={"slurm", "backend"},
 )
 async def list_backend_tools(mcp_name: str, ctx: ServerContext) -> list[dict[str, Any]]:
-    """List tools on a running backend MCP server."""
+    """List tools on a running backend MCP server owned by the authenticated user."""
+    user = await lqcd_session_manager().get_resource(ctx.session_id, "username")
+    if not user:
+        await ctx.error("Cannot find username associated with this session.")
+        return []
+
     backend_mcp_server: Optional[cdata.SlurmMcpServer] = (
         await lqcd_mcp_servers.get_slurm_mcp_server(mcp_name)
     )
     if not backend_mcp_server:
         await ctx.error(f"Cannot find MCP server with name '{mcp_name}'.")
         lqcd_logger.error(f"Cannot find MCP server with name '{mcp_name}'.")
+        return []
+
+    if backend_mcp_server.owner and backend_mcp_server.owner != user:
+        detail = f"User '{user}' attempted to list tools on backend '{mcp_name}' owned by '{backend_mcp_server.owner}'."
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_cloud_access",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={"mcp_name": mcp_name, "owner": backend_mcp_server.owner, "operation": "list_backend_tools"},
+        )
+        await ctx.error(f"Permission denied: you are not the owner of MCP server '{mcp_name}'.")
         return []
 
     if backend_mcp_server.slurm_job_state != "RUNNING" or not backend_mcp_server.url:
@@ -2815,14 +2870,44 @@ async def call_backend_tool(
     ),
     ctx: Optional[ServerContext] = None,
 ) -> str:
-    """Execute a tool on a running backend Slurm MCP server."""
+    """Execute a tool on a running backend Slurm MCP server owned by the authenticated user."""
+    if not ctx:
+        return "Error: No server context provided."
+    user = await lqcd_session_manager().get_resource(ctx.session_id, "username")
+    if not user:
+        await ctx.error("Cannot find username associated with this session.")
+        return "Error: Cannot find username associated with this session."
+
     backend_mcp_server: Optional[cdata.SlurmMcpServer] = (
         await lqcd_mcp_servers.get_slurm_mcp_server(mcp_name)
     )
     if not backend_mcp_server:
-        if ctx:
-            await ctx.error(f"Cannot find MCP server with name '{mcp_name}'.")
+        await ctx.error(f"Cannot find MCP server with name '{mcp_name}'.")
         return f"Error: MCP server '{mcp_name}' not found."
+
+    if backend_mcp_server.owner and backend_mcp_server.owner != user:
+        detail = (
+            f"User '{user}' attempted to execute tool '{tool_name}' on backend "
+            f"'{mcp_name}' owned by '{backend_mcp_server.owner}'."
+        )
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_cloud_access",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            user=user,
+            metadata={
+                "mcp_name": mcp_name,
+                "tool_name": tool_name,
+                "owner": backend_mcp_server.owner,
+                "operation": "call_backend_tool",
+            },
+        )
+        await ctx.error(
+            f"Permission denied: you are not the owner of MCP server '{mcp_name}'."
+        )
+        return f"Error: Permission denied: you are not the owner of MCP server '{mcp_name}'."
 
     if backend_mcp_server.slurm_job_state != "RUNNING" or not backend_mcp_server.url:
         if ctx:

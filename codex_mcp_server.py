@@ -336,17 +336,137 @@ def _sanitize_filename(name: str, fallback: str = "download") -> str:
     return safe or fallback
 
 
+# Hard deny-list of sensitive credential, key, history, and system paths that
+# slurm_codex_read_file / slurm_codex_list_files will NEVER access (even when
+# allow_outside_workdir=True or via symlinks).
+_DENIED_PATH_COMPONENTS: frozenset[str] = frozenset(
+    {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".globus",
+        ".globusonline",
+        ".docker",
+        ".codex",
+    }
+)
+
+_DENIED_RELATIVE_SUBPATHS: tuple[tuple[str, ...], ...] = (
+    (".config", "gh"),
+    (".config", "gcloud"),
+    (".config", "codex"),
+    (".local", "share", "keyrings"),
+)
+
+_DENIED_FILENAMES: frozenset[str] = frozenset(
+    {
+        ".netrc",
+        ".git-credentials",
+        ".pgpass",
+        ".my.cnf",
+        ".npmrc",
+        ".pypirc",
+        ".vault-token",
+        ".k5login",
+        ".xauthority",
+        ".bash_history",
+        ".zsh_history",
+        ".history",
+        ".python_history",
+        ".mysql_history",
+        ".server_env",
+        ".server_env.prod",
+        ".server_env.test",
+        "privkey.pem",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "munge.key",
+        "jwt_hs256.key",
+        "slurmdbd.conf",
+        "shadow",
+        "gshadow",
+        "sudoers",
+    }
+)
+
+_DENIED_FILENAME_PREFIXES: tuple[str, ...] = (
+    "krb5cc_",
+    "lqcd_oidc_settings_",
+    "jlab_iri_mcp_proxy_secrets",
+)
+
+_DENIED_SYSTEM_PREFIXES: tuple[Path, ...] = tuple(
+    Path(p).resolve()
+    for p in (
+        "/proc",
+        "/sys",
+        "/root",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/etc/munge",
+        "/usr/local/lqcd_proxy",
+    )
+)
+
+
+def _is_denied_sensitive_path(resolved: Path) -> Optional[str]:
+    """Return a reason string if `resolved` matches the sensitive-file deny-list, else None."""
+    # 1. Protected system / proxy prefixes
+    for sys_prefix in _DENIED_SYSTEM_PREFIXES:
+        if resolved == sys_prefix or sys_prefix in resolved.parents:
+            return f"protected system/proxy path '{sys_prefix}'"
+
+    parts_lower = tuple(p.lower() for p in resolved.parts)
+
+    # 2. Sensitive credential directories anywhere in the path
+    for comp in parts_lower:
+        if comp in _DENIED_PATH_COMPONENTS:
+            return f"sensitive credential directory '{comp}'"
+
+    # 3. Multi-component sensitive subpaths (e.g. .config/gh, .local/share/keyrings)
+    for sub in _DENIED_RELATIVE_SUBPATHS:
+        n = len(sub)
+        for i in range(len(parts_lower) - n + 1):
+            if parts_lower[i : i + n] == sub:
+                return f"sensitive credential directory '{'/'.join(sub)}'"
+
+    # 4. Sensitive filenames & prefixes
+    name_lower = resolved.name.lower()
+    if name_lower in _DENIED_FILENAMES:
+        return f"sensitive credential/history file '{resolved.name}'"
+    for prefix in _DENIED_FILENAME_PREFIXES:
+        if name_lower.startswith(prefix):
+            return f"sensitive credential file matching '{prefix}*'"
+
+    return None
+
+
 def _resolve_remote_path(
     path: str, allow_outside_workdir: bool = False
 ) -> tuple[Path, Path]:
     """
     Resolve a user-supplied remote path relative to active workdir and enforce containment
     unless allow_outside_workdir=True (and CODEX_STRICT_WORKDIR is not enabled).
+    Always blocks sensitive credential, key, history, and protected system paths.
     """
     base_dir = Path(state.workdir or os.getcwd()).resolve()
     raw_str = (path or ".").strip() or "."
     raw_path = Path(raw_str).expanduser()
     resolved = (base_dir / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+
+    deny_reason = _is_denied_sensitive_path(resolved)
+    if deny_reason is not None:
+        lqcd_logger.warning(
+            f"SECURITY ALERT: Blocked Codex file access to '{resolved}' ({deny_reason})."
+        )
+        raise PermissionError(
+            f"Access denied: '{resolved}' is blocked by the sensitive-file deny-list ({deny_reason})."
+        )
 
     is_within = resolved == base_dir or base_dir in resolved.parents
     if not is_within:
@@ -418,6 +538,8 @@ def _list_files_sync(
 
     def _make_entry(p: Path) -> Optional[dict[str, Any]]:
         try:
+            if _is_denied_sensitive_path(p.resolve()) is not None:
+                return None
             st = p.lstat()
         except OSError:
             return None

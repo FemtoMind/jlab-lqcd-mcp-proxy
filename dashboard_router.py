@@ -8,12 +8,17 @@ import pwd
 import subprocess
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from lqcd_logger import lqcd_logger
 from security_logger import log_security_event
-from dashboard_auth import get_dashboard_user, get_dashboard_auth_manager, security_bearer
+from dashboard_auth import (
+    DASHBOARD_SESSION_COOKIE_NAME,
+    get_dashboard_user,
+    get_dashboard_auth_manager,
+    security_bearer,
+)
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import Security
 import common_data as cdata
@@ -109,11 +114,61 @@ class ExecuteToolRequest(BaseModel):
     )
 
 
+DASHBOARD_COOKIE_PATH = "/jlab/lqcd/mcp/dashboard"
+
+
+def _should_set_secure_cookie(request: Request) -> bool:
+    """Return True when the dashboard session cookie must carry the Secure flag."""
+    override = (os.getenv("DASHBOARD_COOKIE_SECURE") or "").strip().lower()
+    if override in ("true", "1", "yes"):
+        return True
+    if override in ("false", "0", "no"):
+        return False
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    )
+    return request.url.scheme == "https" or forwarded_proto == "https"
+
+
 # --- HTML Dashboard View ---
 @dashboard_router.get("", response_class=HTMLResponse)
 @dashboard_router.get("/", response_class=HTMLResponse)
 async def serve_dashboard_page(request: Request):
-    """Serve the static Single Page Dashboard HTML."""
+    """
+    Serve the static Single Page Dashboard HTML.
+    When opened with a one-time `?token=<ticket>` launch link, immediately consume
+    the ticket, mint an HttpOnly session cookie, and 302-redirect to the clean URL
+    so the ticket never stays in the address bar, browser history, or Referer headers.
+    """
+    launch_ticket = (request.query_params.get("token") or "").strip()
+    if launch_ticket:
+        mgr = get_dashboard_auth_manager()
+        exchanged = await mgr.exchange_ticket_for_session(launch_ticket)
+        resp = RedirectResponse(url=DASHBOARD_COOKIE_PATH, status_code=302)
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        if exchanged is not None:
+            session_token, _session_data = exchanged
+            resp.set_cookie(
+                key=DASHBOARD_SESSION_COOKIE_NAME,
+                value=session_token,
+                max_age=mgr.default_ttl_seconds,
+                path=DASHBOARD_COOKIE_PATH,
+                httponly=True,
+                secure=_should_set_secure_cookie(request),
+                samesite="lax",
+            )
+        else:
+            log_security_event(
+                "dashboard_ticket_rejected",
+                "Rejected invalid, expired, or already-used dashboard launch ticket.",
+                severity="MEDIUM",
+                action="blocked",
+                status_code=302,
+            )
+        return resp
+
     if not os.path.isfile(STATIC_INDEX_HTML_PATH):
         raise HTTPException(
             status_code=404,
@@ -121,7 +176,38 @@ async def serve_dashboard_page(request: Request):
         )
     with open(STATIC_INDEX_HTML_PATH, "r", encoding="utf-8") as f:
         html_content = f.read()
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(
+        content=html_content,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
+@dashboard_router.post("/logout")
+async def logout_dashboard_session(
+    request: Request,
+    response: Response,
+    auth_credentials: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+) -> dict[str, Any]:
+    """Revoke the active HttpOnly dashboard session cookie and clear cached Bearer token."""
+    mgr = get_dashboard_auth_manager()
+    session_cookie = request.cookies.get(DASHBOARD_SESSION_COOKIE_NAME)
+    if session_cookie:
+        await mgr.revoke_session(session_cookie)
+    if auth_credentials and auth_credentials.credentials:
+        await mgr.revoke_ticket(auth_credentials.credentials)
+
+    response.delete_cookie(
+        key=DASHBOARD_SESSION_COOKIE_NAME,
+        path=DASHBOARD_COOKIE_PATH,
+        httponly=True,
+        secure=_should_set_secure_cookie(request),
+        samesite="lax",
+    )
+    return {"status": "success", "message": "Signed out."}
 
 
 @dashboard_router.get("/guide", response_class=HTMLResponse)
@@ -349,6 +435,23 @@ async def get_server_tools(
                 status_code=404, detail=f"MCP server '{mcp_name}' not found."
             )
 
+        if server.owner and server.owner != current_user:
+            detail = f"Dashboard user '{current_user}' attempted to list tools on backend '{mcp_name}' owned by '{server.owner}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "unauthorized_cloud_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=current_user,
+                status_code=403,
+                metadata={"mcp_name": mcp_name, "owner": server.owner, "operation": "dashboard_get_tools"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: you are not the owner of MCP server '{mcp_name}'.",
+            )
+
         if server.slurm_job_state != "RUNNING" or not server.url:
             return {
                 "status": "pending",
@@ -455,6 +558,31 @@ async def execute_server_tool(
         if not server:
             raise HTTPException(
                 status_code=404, detail=f"MCP server '{mcp_name}' not found."
+            )
+
+        if server.owner and server.owner != current_user:
+            detail = (
+                f"Dashboard user '{current_user}' attempted to execute tool '{tool_name}' "
+                f"on backend '{mcp_name}' owned by '{server.owner}'."
+            )
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "unauthorized_cloud_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=current_user,
+                status_code=403,
+                metadata={
+                    "mcp_name": mcp_name,
+                    "tool_name": tool_name,
+                    "owner": server.owner,
+                    "operation": "dashboard_execute_tool",
+                },
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: you are not the owner of MCP server '{mcp_name}'.",
             )
 
         if server.slurm_job_state != "RUNNING" or not server.url:
@@ -761,6 +889,22 @@ async def get_mcp_client_config(
         server: Optional[cdata.SlurmMcpServer] = (
             await lqcd_mcp_servers.get_slurm_mcp_server(mcp_name)
         )
+        if server and server.owner and server.owner != current_user:
+            detail = f"Dashboard user '{current_user}' attempted to read MCP config for '{mcp_name}' owned by '{server.owner}'."
+            lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+            log_security_event(
+                "unauthorized_cloud_access",
+                detail,
+                severity="HIGH",
+                action="blocked",
+                user=current_user,
+                status_code=403,
+                metadata={"mcp_name": mcp_name, "owner": server.owner, "operation": "dashboard_mcp_config"},
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied: you are not the owner of MCP server '{mcp_name}'.",
+            )
 
         base_url = str(request.base_url).rstrip("/")
         # Remote proxied endpoint
@@ -794,6 +938,8 @@ async def get_mcp_client_config(
             "vscode_mcp_json": vscode_config,
             "claude_desktop_json": claude_config,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         lqcd_logger.error(f"Error generating MCP config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -933,6 +1079,8 @@ async def cancel_dashboard_regular_job(
                 f"Issued cancellation for job {payload.job_id}.",
             ),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         lqcd_logger.error(f"Error cancelling regular Slurm job: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -294,7 +294,7 @@ async def slurm_dashboard(ctx: ServerContext) -> str:
         f"### 🚀 Slurm MCP Web Dashboard\n\n"
         f"The Slurm MCP Dashboard has been prepared for user **`{user}`**.\n\n"
         f"👉 **[Click Here to Open Dashboard]({dashboard_url})**\n\n"
-        f"- **Direct URL:** `{dashboard_url}`\n"
+        f"- **One-Time Sign-In URL:** `{dashboard_url}` _(single-use link valid for 5 minutes; establishes a 30-minute secure browser session)_\n"
         f"- **Idle Compute Nodes:** {num_idle}\n"
         f"- **Running MCP Servers:** {running_count}\n"
         f"- **Status:** {status_msg}\n\n"

@@ -121,7 +121,12 @@ if fastmcp_version_3() == True:
     lqcd_mcp_settings.is_fastmcp_version_3 = True
 
 # Load OIDC config and user mapping before building MCP app so native MCP OAuth 2.1 can configure routes
-from lqcd_oidc_auth import auth_router, read_oidc_auth_info, load_user_account_mapping
+from lqcd_oidc_auth import (
+    auth_router,
+    can_user_launch_mcp,
+    read_oidc_auth_info,
+    load_user_account_mapping,
+)
 read_oidc_auth_info()
 load_user_account_mapping()
 
@@ -160,7 +165,7 @@ from session_manager import lqcd_session_manager
 from common_data import SlurmMcpServer
 
 from contextlib import asynccontextmanager
-from slurm_mcp_server import lqcd_mcp_servers, lqcd_slurm_manager
+from slurm_mcp_server import lqcd_mcp_servers, lqcd_slurm_manager, run_slurm_command
 
 
 # Scan slurm jobs every 60 seconds
@@ -249,10 +254,13 @@ async def proxy_app_lifespan(app):
                 pass
 
 
-# Initialize FastAPI app
+# Initialize FastAPI app (disable public Swagger/OpenAPI docs when DEBUG=false)
 proxy_app = FastAPI(
     title="Jefferson Lab LQCD MCP FastAPI Dynamic Proxy Server",
     lifespan=proxy_app_lifespan,
+    docs_url="/docs" if _debug else None,
+    redoc_url="/redoc" if _debug else None,
+    openapi_url="/openapi.json" if _debug else None,
 )
 security = HTTPBearer()
 
@@ -461,8 +469,9 @@ def require_registration_subnet(request: Request) -> str:
     return client_host
 
 
-async def _validate_registration_server_url(server_url: str) -> None:
-    """Ensure registered backend server_url uses http(s) and points to an allowed subnet."""
+async def _validate_registration_server_url(server_url: str) -> list[str]:
+    """Ensure registered backend server_url uses http(s) and points to an allowed subnet.
+    Returns normalized resolved IP strings."""
     parsed = urlparse(server_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(
@@ -507,6 +516,198 @@ async def _validate_registration_server_url(server_url: str) -> None:
             status_code=403,
             detail="Forbidden: server_url host must be within the allowed registration subnets.",
         )
+    normalized: list[str] = []
+    for ip in resolved_ips:
+        addr = _normalize_ip(ip)
+        if addr is not None:
+            normalized.append(str(addr))
+    return normalized
+
+
+_verify_registration_slurm = (
+    os.getenv("MCP_REGISTRATION_VERIFY_SLURM", "true").lower() == "true"
+)
+
+
+async def _verify_registration_with_slurm(
+    request: Request,
+    mcp_name: str,
+    server_url: str,
+    resolved_server_ips: list[str],
+    owner: str,
+    parsed_job_id: int,
+    job_name: str,
+) -> None:
+    """
+    Verify a POST /server registration directly against Slurm and existing server state
+    to prevent inside-subnet spoofing, owner impersonation, and route hijacking.
+    """
+    client_host = request.client.host if request.client else ""
+    norm_client_ip = str(_normalize_ip(client_host) or client_host)
+
+    def _reject(status_code: int, detail: str, metadata: dict | None = None) -> None:
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_server_registration",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            client_ip=client_host,
+            user=owner,
+            method=request.method,
+            path=request.url.path,
+            status_code=status_code,
+            metadata=metadata,
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    if parsed_job_id <= 0:
+        _reject(400, f"Invalid job_id '{parsed_job_id}': must be a positive Slurm job ID.")
+
+    if job_name != mcp_name:
+        _reject(
+            403,
+            f"Registration mismatch: job_name '{job_name}' does not match mcp_name '{mcp_name}'.",
+            {"mcp_name": mcp_name, "job_name": job_name, "job_id": parsed_job_id},
+        )
+
+    # Reject overwriting an active server owned by a different user
+    existing = await lqcd_mcp_servers.get_slurm_mcp_server(mcp_name)
+    if (
+        existing is not None
+        and existing.slurm_job_state in ("RUNNING", "PENDING")
+        and existing.owner
+        and existing.owner != owner
+    ):
+        _reject(
+            409,
+            f"Cannot overwrite active MCP server '{mcp_name}' owned by '{existing.owner}' (attempted by '{owner}').",
+            {"mcp_name": mcp_name, "existing_owner": existing.owner, "attempted_owner": owner},
+        )
+
+    if not can_user_launch_mcp(owner):
+        _reject(
+            403,
+            f"User '{owner}' is not authorized to register interactive MCP servers.",
+            {"mcp_name": mcp_name, "owner": owner, "job_id": parsed_job_id},
+        )
+
+    if not _verify_registration_slurm:
+        return
+
+    # Query Slurm directly to verify job exists, is RUNNING, matches owner/name, and node IP matches
+    try:
+        squeue_out = await run_slurm_command(
+            ["squeue", f"--job={parsed_job_id}", "--format=%u|%j|%T|%N", "-h"]
+        )
+    except Exception as e:
+        _reject(
+            403,
+            f"Failed to verify Slurm job {parsed_job_id} during registration: {e}",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+        )
+
+    lines = [ln.strip() for ln in squeue_out.splitlines() if ln.strip()]
+    if not lines:
+        _reject(
+            403,
+            f"Slurm job {parsed_job_id} is not active in squeue; rejecting registration for '{mcp_name}'.",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+        )
+
+    parts = lines[0].split("|")
+    if len(parts) < 4:
+        _reject(
+            403,
+            f"Unexpected squeue output while verifying job {parsed_job_id}.",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+        )
+
+    slurm_user, slurm_job_name, slurm_state, slurm_nodelist = (
+        parts[0].strip(),
+        parts[1].strip(),
+        parts[2].strip(),
+        parts[3].strip(),
+    )
+
+    if slurm_state != "RUNNING":
+        _reject(
+            403,
+            f"Slurm job {parsed_job_id} is in state '{slurm_state}' (must be RUNNING) to register '{mcp_name}'.",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_state": slurm_state},
+        )
+
+    if slurm_user != owner:
+        _reject(
+            403,
+            f"Owner spoof detected: registration claimed owner '{owner}' for Slurm job {parsed_job_id}, actual owner is '{slurm_user}'.",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id, "claimed_owner": owner, "slurm_user": slurm_user},
+        )
+
+    if slurm_job_name != mcp_name:
+        _reject(
+            403,
+            f"Job name mismatch: registration claimed '{mcp_name}' for Slurm job {parsed_job_id}, actual Slurm JobName is '{slurm_job_name}'.",
+            {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_job_name": slurm_job_name},
+        )
+
+    # Expand allocated Slurm compute node hostnames and verify server_url/client IPs match
+    if slurm_nodelist and not slurm_nodelist.startswith("("):
+        node_names: list[str] = []
+        if any(ch in slurm_nodelist for ch in ("[", ",")):
+            try:
+                expanded_out = await run_slurm_command(
+                    ["scontrol", "show", "hostnames", slurm_nodelist]
+                )
+                node_names = [n.strip() for n in expanded_out.splitlines() if n.strip()]
+            except Exception as e:
+                lqcd_logger.warning(f"Could not expand Slurm nodelist '{slurm_nodelist}': {e}")
+        else:
+            node_names = [slurm_nodelist]
+
+        allocated_ips: set[str] = set()
+        for node in node_names:
+            try:
+                infos = await asyncio.to_thread(socket.getaddrinfo, node, None)
+                for info in infos:
+                    if info[4] and isinstance(info[4][0], str):
+                        addr = _normalize_ip(info[4][0])
+                        if addr is not None:
+                            allocated_ips.add(str(addr))
+            except socket.gaierror:
+                pass
+
+        if allocated_ips:
+            # In single-node local test mode, loopback IPs also match the local host
+            def _matches_allocated(ip_str: str) -> bool:
+                if ip_str in allocated_ips:
+                    return True
+                if not _jlab_slurm and _is_ip_allowed(ip_str, _LOOPBACK_NETWORKS):
+                    return True
+                return False
+
+            if not all(_matches_allocated(ip) for ip in resolved_server_ips):
+                _reject(
+                    403,
+                    f"server_url '{server_url}' (IPs: {resolved_server_ips}) does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
+                    {
+                        "mcp_name": mcp_name,
+                        "job_id": parsed_job_id,
+                        "server_ips": resolved_server_ips,
+                        "allocated_ips": sorted(allocated_ips),
+                    },
+                )
+            if norm_client_ip and not _matches_allocated(norm_client_ip):
+                _reject(
+                    403,
+                    f"Registration client IP '{norm_client_ip}' does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
+                    {
+                        "mcp_name": mcp_name,
+                        "job_id": parsed_job_id,
+                        "client_ip": norm_client_ip,
+                        "allocated_ips": sorted(allocated_ips),
+                    },
+                )
 
 
 # Add some endpoints to the proxy server
@@ -523,16 +724,30 @@ async def get_cloud_servers():
 #   'http://127.0.0.1:8000/server?mcp_name=test&server_url=http%3A%2F%2F127.0.0.1%3A8123%2Fmcp&owner=chen' \
 #   -H 'accept: application/json' \
 #   -d ''
-# Add a backend server (restricted to MCP_REGISTRATION_ALLOWED_CIDRS)
+# Add a backend server (restricted to MCP_REGISTRATION_ALLOWED_CIDRS + verified against Slurm)
 @proxy_app.post("/server", dependencies=[Depends(require_registration_subnet)])
 async def add_cloud_server(
-    mcp_name: str, server_url: str, owner: str, job_id: str, job_name: str
+    request: Request,
+    mcp_name: str,
+    server_url: str,
+    owner: str,
+    job_id: str,
+    job_name: str,
 ):
-    await _validate_registration_server_url(server_url)
+    resolved_server_ips = await _validate_registration_server_url(server_url)
     try:
         parsed_job_id = int(job_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid job_id: must be an integer.")
+    await _verify_registration_with_slurm(
+        request,
+        mcp_name=mcp_name,
+        server_url=server_url,
+        resolved_server_ips=resolved_server_ips,
+        owner=owner,
+        parsed_job_id=parsed_job_id,
+        job_name=job_name,
+    )
     lqcd_logger.info("Adding cloud server: {}".format(mcp_name))
     await register_cloud_server(mcp_name, server_url, owner, parsed_job_id, job_name)
     return {"status": "success"}

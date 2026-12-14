@@ -1534,18 +1534,26 @@
 
     // Initialize on page load
     document.addEventListener("DOMContentLoaded", () => {
-      // 1. Resolve Auth Ticket / Token
+      // 1. Strip any stray ?token= query parameter from the URL (one-time launch
+      // tickets are exchanged server-side for an HttpOnly session cookie via 302).
       const urlParams = new URLSearchParams(window.location.search);
-      const tokenParam = urlParams.get("token");
-      if (tokenParam) {
-        authToken = tokenParam;
-        sessionStorage.setItem("mcp_dashboard_token", tokenParam);
-        localStorage.setItem("mcp_dashboard_token", tokenParam);
-      } else {
-        authToken = sessionStorage.getItem("mcp_dashboard_token") || localStorage.getItem("mcp_dashboard_token") || "";
+      if (urlParams.has("token")) {
+        urlParams.delete("token");
+        const cleanQuery = urlParams.toString();
+        const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : "") + window.location.hash;
+        window.history.replaceState({}, document.title, cleanUrl);
       }
 
-      // 2. Fetch Initial Status & Data
+      // Clear any legacy localStorage token entries from earlier builds
+      try {
+        localStorage.removeItem("mcp_dashboard_token");
+        localStorage.removeItem("mcp_token_bundle");
+      } catch (e) {}
+
+      // Restore optional in-tab Globus OAuth Bearer token (if user signed in via Globus modal)
+      authToken = sessionStorage.getItem("mcp_dashboard_token") || "";
+
+      // 2. Fetch Initial Status & Data (sends HttpOnly cookie automatically + Bearer if present)
       fetchDashboardData();
 
       // 3. Start Auto-Refresh Timer
@@ -1562,10 +1570,9 @@
 
     async function fetchDashboardData() {
       try {
-        const querySuffix = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
-
-        // Status request
-        const statusRes = await fetch(`${API_BASE}/status${querySuffix}`, {
+        // Status request (never put tokens in URL query parameters)
+        const statusRes = await fetch(`${API_BASE}/status`, {
+          credentials: "same-origin",
           headers: getAuthHeaders()
         });
 
@@ -1734,7 +1741,8 @@
         }
 
         // Servers list request
-        const serversRes = await fetch(`${API_BASE}/servers${querySuffix}`, {
+        const serversRes = await fetch(`${API_BASE}/servers`, {
+          credentials: "same-origin",
           headers: getAuthHeaders()
         });
         const serversData = await serversRes.json();
@@ -1746,7 +1754,8 @@
 
         // Regular jobs list request
         try {
-          const regRes = await fetch(`${API_BASE}/regular-jobs${querySuffix}`, {
+          const regRes = await fetch(`${API_BASE}/regular-jobs`, {
+            credentials: "same-origin",
             headers: getAuthHeaders()
           });
           const regData = await regRes.json();
@@ -2586,20 +2595,26 @@ python3 /path/to/my_mcp_server.py
     function setAuthenticatedToken(token, rawData) {
       authToken = token;
       sessionStorage.setItem("mcp_dashboard_token", token);
-      localStorage.setItem("mcp_dashboard_token", token);
       if (rawData && typeof rawData === "object") {
         sessionStorage.setItem("mcp_token_bundle", JSON.stringify(rawData));
-        localStorage.setItem("mcp_token_bundle", JSON.stringify(rawData));
       } else {
         sessionStorage.removeItem("mcp_token_bundle");
-        localStorage.removeItem("mcp_token_bundle");
       }
       closeModal("modal-auth");
       startAutoRefresh();
       fetchDashboardData();
     }
 
-    function signOut() {
+    async function signOut() {
+      try {
+        await fetch(`${API_BASE}/logout`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: getAuthHeaders()
+        });
+      } catch (e) {
+        console.warn("Dashboard logout request failed:", e);
+      }
       authToken = "";
       currentUser = "";
       sessionStorage.removeItem("mcp_dashboard_token");
@@ -3362,8 +3377,8 @@ print("Codex Response:", response.choices[0].message)
 
     async function loadRegularJobs() {
       try {
-        const querySuffix = authToken ? `?token=${encodeURIComponent(authToken)}` : "";
-        const res = await fetch(`${API_BASE}/regular-jobs${querySuffix}`, {
+        const res = await fetch(`${API_BASE}/regular-jobs`, {
+          credentials: "same-origin",
           headers: getAuthHeaders()
         });
         const data = await res.json();
