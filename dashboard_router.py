@@ -356,7 +356,7 @@ async def list_dashboard_servers(
 
 @dashboard_router.get("/proxy-tools")
 async def get_proxy_server_tools(
-    current_user: Optional[str] = Depends(get_optional_dashboard_user),
+    current_user: str = Depends(get_dashboard_user),
 ) -> dict[str, Any]:
     """
     Introspect all tools hosted directly on the central LQCD MCP Proxy Server (/jlab/).

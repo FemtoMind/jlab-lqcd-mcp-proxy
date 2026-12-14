@@ -3721,8 +3721,19 @@ echo "Completed at $(date)"
 
       try {
         const res = await fetch(`${API_BASE}/proxy-tools`, {
+          credentials: "same-origin",
           headers: getAuthHeaders()
         });
+        if (res.status === 401 || res.status === 403) {
+          grid.innerHTML = `
+            <div class="empty-state">
+              <div class="empty-state-icon">🔒</div>
+              <h3>Sign in required</h3>
+              <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">Please sign in with Globus or open the dashboard from your MCP client to view central proxy tools.</p>
+            </div>
+          `;
+          return;
+        }
         const data = await res.json();
         if (data.status === "success" && data.tools) {
           allProxyTools = data.tools;
