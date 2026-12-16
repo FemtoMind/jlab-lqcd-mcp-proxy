@@ -127,6 +127,99 @@ def can_user_launch_mcp(user_id: str) -> bool:
     return False
 
 
+def extract_globus_session_assurance(introspect_data: Any) -> dict[str, Any]:
+    """
+    Extract sanitized MFA, High Assurance, IdP, and auth_time assertions from a
+    Globus RS token introspection response (include='identity_set_detail,session_info').
+    """
+    data = _as_dict(introspect_data)
+    session_info = _as_dict(data.get("session_info"))
+    authentications = _as_dict(session_info.get("authentications"))
+
+    # Map identity_id -> identity metadata from identity_set_detail for readable logging
+    id_detail_map: dict[str, dict[str, Any]] = {}
+    identity_set_detail = data.get("identity_set_detail")
+    if isinstance(identity_set_detail, list):
+        for item in identity_set_detail:
+            if isinstance(item, dict) and item.get("sub"):
+                id_detail_map[str(item["sub"])] = item
+
+    now = time.time()
+    parsed_auths: list[dict[str, Any]] = []
+    idp_domains: set[str] = set()
+    latest_auth_time: int | None = None
+
+    for identity_id, raw_auth in authentications.items():
+        if not isinstance(raw_auth, dict):
+            continue
+        detail = id_detail_map.get(str(identity_id), {})
+        username = (
+            detail.get("username")
+            or raw_auth.get("username")
+            or raw_auth.get("email")
+            or ""
+        )
+        if "@" in username:
+            idp_domains.add(username.rsplit("@", 1)[1].lower())
+
+        acr_raw = raw_auth.get("acr")
+        amr_raw = raw_auth.get("amr")
+        if isinstance(amr_raw, (list, tuple)):
+            amr_list = [str(v) for v in amr_raw if v is not None]
+        elif isinstance(amr_raw, str) and amr_raw.strip():
+            amr_list = [amr_raw.strip()]
+        else:
+            amr_list = []
+
+        acr_str = str(acr_raw).strip() if acr_raw is not None else ""
+        high_assurance = bool(raw_auth.get("high_assurance", False))
+
+        # REFEDS MFA (e.g. https://refeds.org/profile/mfa), AMR "mfa", or HA flag
+        mfa_asserted = (
+            high_assurance
+            or any(v.lower() == "mfa" for v in amr_list)
+            or ("mfa" in acr_str.lower())
+        )
+
+        auth_time_val = raw_auth.get("auth_time")
+        auth_time_int: int | None = None
+        age_seconds: int | None = None
+        if isinstance(auth_time_val, (int, float)) and not isinstance(auth_time_val, bool):
+            auth_time_int = int(auth_time_val)
+            age_seconds = max(0, int(now - auth_time_int))
+            if latest_auth_time is None or auth_time_int > latest_auth_time:
+                latest_auth_time = auth_time_int
+
+        parsed_auths.append(
+            {
+                "identity_id": str(identity_id),
+                "username": username or None,
+                "idp": raw_auth.get("idp") or detail.get("identity_provider"),
+                "idp_name": detail.get("identity_provider_display_name"),
+                "acr": acr_str or None,
+                "amr": amr_list,
+                "high_assurance": high_assurance,
+                "mfa_asserted": mfa_asserted,
+                "auth_time": auth_time_int,
+                "age_seconds": age_seconds,
+            }
+        )
+
+    return {
+        "session_id": session_info.get("session_id"),
+        "mfa_asserted": any(a["mfa_asserted"] for a in parsed_auths),
+        "high_assurance": any(a["high_assurance"] for a in parsed_auths),
+        "latest_auth_time": latest_auth_time,
+        "auth_age_seconds": (
+            max(0, int(now - latest_auth_time))
+            if latest_auth_time is not None
+            else None
+        ),
+        "idp_domains": sorted(idp_domains),
+        "authentications": parsed_auths,
+    }
+
+
 def validate_globus_rs_token(token: str) -> tuple[bool, dict | None]:
     """
     Validates a Globus token using Resource Server (RS) Introspection.
@@ -172,7 +265,10 @@ def validate_globus_rs_token(token: str) -> tuple[bool, dict | None]:
             )
             return False, {"message": f"Token missing scope: {expected_scope}"}
 
-        # Extract user identity
+        # Extract user identity & IdP session assurance assertions (MFA, ACR/AMR, HA, auth_time)
+        introspect_data = getattr(introspect, "data", introspect)
+        session_assurance = extract_globus_session_assurance(introspect_data)
+
         user_identity = introspect.get("username")
         session_info = introspect.get("session_info", {})
         authentications = session_info.get("authentications", {})
@@ -182,13 +278,73 @@ def validate_globus_rs_token(token: str) -> tuple[bool, dict | None]:
         if not user_identity:
             user_identity = introspect.get("sub")
 
+        lqcd_logger.info(
+            "Globus session assurance for '%s': mfa_asserted=%s, high_assurance=%s, "
+            "auth_age_s=%s, idp_domains=%s, authentications=%s",
+            user_identity or "unknown",
+            session_assurance["mfa_asserted"],
+            session_assurance["high_assurance"],
+            session_assurance["auth_age_seconds"],
+            session_assurance["idp_domains"],
+            session_assurance["authentications"],
+        )
+
+        # Optional server-side MFA / freshness / IdP domain policy enforcement
+        require_mfa = os.getenv("GLOBUS_REQUIRE_MFA", "false").strip().lower() == "true"
+        max_auth_age = int(os.getenv("GLOBUS_MAX_AUTH_AGE_SECONDS", "0") or "0")
+        allowed_domains_raw = os.getenv("GLOBUS_ALLOWED_IDP_DOMAINS", "").strip()
+        allowed_domains = {
+            d.strip().lower() for d in allowed_domains_raw.split(",") if d.strip()
+        }
+
+        if require_mfa and not session_assurance["mfa_asserted"]:
+            msg = (
+                f"MFA required: Globus session for '{user_identity}' did not assert MFA "
+                f"(authentications={session_assurance['authentications']})."
+            )
+            lqcd_logger.warning(f"SECURITY ALERT: {msg}")
+            return False, {
+                "policy_rejected": True,
+                "message": "Multi-factor authentication (MFA) is required. Please re-authenticate with an MFA-enabled IdP.",
+                "session_assurance": session_assurance,
+            }
+
+        if max_auth_age > 0:
+            age = session_assurance["auth_age_seconds"]
+            if age is None or age > max_auth_age:
+                msg = (
+                    f"Session freshness required: Globus auth_age_seconds={age} exceeds "
+                    f"GLOBUS_MAX_AUTH_AGE_SECONDS={max_auth_age} for '{user_identity}'."
+                )
+                lqcd_logger.warning(f"SECURITY ALERT: {msg}")
+                return False, {
+                    "policy_rejected": True,
+                    "message": f"Your login session is too old (max {max_auth_age}s). Please sign in again.",
+                    "session_assurance": session_assurance,
+                }
+
+        if allowed_domains:
+            observed_domains = set(session_assurance["idp_domains"])
+            if not (observed_domains & allowed_domains):
+                msg = (
+                    f"IdP domain policy rejected '{user_identity}': observed={sorted(observed_domains)}, "
+                    f"allowed={sorted(allowed_domains)}."
+                )
+                lqcd_logger.warning(f"SECURITY ALERT: {msg}")
+                return False, {
+                    "policy_rejected": True,
+                    "message": "Your Globus session did not authenticate through an allowed institutional IdP.",
+                    "session_assurance": session_assurance,
+                }
+
         if user_identity:
             user_info = {
                 "username": user_identity,
                 "email": user_identity if "@" in user_identity else None,
                 "sub": introspect.get("sub"),
                 "preferred_username": user_identity,
-                "globus_introspect": getattr(introspect, "data", introspect),
+                "globus_introspect": introspect_data,
+                "session_assurance": session_assurance,
             }
             lqcd_logger.info(f"Globus RS Token is valid for identity: {user_identity}")
             return True, user_info
@@ -219,6 +375,8 @@ def validate_authorized_token(token: str):
     is_rs_valid, rs_user_info = validate_globus_rs_token(token)
     if is_rs_valid and rs_user_info:
         return True, rs_user_info
+    if isinstance(rs_user_info, dict) and rs_user_info.get("policy_rejected"):
+        return False, rs_user_info
 
     # 2. Fall back to standard OIDC UserInfo validation
     if __auth_info is None:
@@ -356,6 +514,14 @@ async def get_auth_flow_info():
     flow_type = (
         "auth_code" if not __auth_info.device_authorization_url else "device_code"
     )
+    request_mfa = (
+        os.getenv("GLOBUS_REQUEST_MFA", "").strip().lower() == "true"
+        or os.getenv("GLOBUS_REQUIRE_MFA", "false").strip().lower() == "true"
+    )
+    required_domain = (
+        os.getenv("GLOBUS_SESSION_REQUIRED_DOMAIN", "").strip()
+        or os.getenv("GLOBUS_ALLOWED_IDP_DOMAINS", "").strip()
+    )
     return {
         "provider": __auth_info.provider,
         "flow_type": flow_type,
@@ -365,6 +531,8 @@ async def get_auth_flow_info():
         "scope": __auth_info.scope,
         "globus_rs_id": __auth_info.globus_rs_id,
         "globus_rs_scope_suffix": __auth_info.globus_rs_scope_suffix,
+        "request_mfa": request_mfa,
+        "session_required_single_domain": required_domain,
     }
 
 
@@ -520,9 +688,14 @@ async def auth_whoami(request: Request):
 
     valid, user_info = validate_authorized_token(token)
     if not valid or not isinstance(user_info, dict):
+        detail_msg = (
+            user_info.get("message")
+            if isinstance(user_info, dict) and user_info.get("policy_rejected")
+            else "Invalid or expired Bearer token."
+        )
         raise HTTPException(
             status_code=401,
-            detail="Invalid or expired Bearer token.",
+            detail=detail_msg,
         )
 
     user_login = (
@@ -539,8 +712,11 @@ async def auth_whoami(request: Request):
     allow_mcp = can_user_launch_mcp(user_login) or (
         can_user_launch_mcp(local_account) if local_account else False
     )
-    return {
+    resp_payload: dict[str, Any] = {
         "user_id": user_login,
         "user_account": local_account,
         "allow_mcp": allow_mcp,
     }
+    if user_info.get("session_assurance") is not None:
+        resp_payload["session_assurance"] = user_info["session_assurance"]
+    return resp_payload

@@ -394,6 +394,8 @@ class LQCDMCPClient:
         scope = ""
         globus_rs_id = ""
         globus_rs_scope_suffix = ""
+        request_mfa = False
+        required_domain = ""
 
         async with httpx.AsyncClient(verify=do_verify) as client:
             try:
@@ -407,6 +409,8 @@ class LQCDMCPClient:
                     scope = info_data.get("scope", "")
                     globus_rs_id = info_data.get("globus_rs_id", "")
                     globus_rs_scope_suffix = info_data.get("globus_rs_scope_suffix", "")
+                    request_mfa = bool(info_data.get("request_mfa", False))
+                    required_domain = str(info_data.get("session_required_single_domain", "") or "").strip()
             except Exception:
                 pass
 
@@ -436,6 +440,11 @@ class LQCDMCPClient:
                     f"&code_challenge_method=S256"
                     f"&prompt=login"
                 )
+                if required_domain:
+                    from urllib.parse import quote
+                    auth_url += f"&session_required_single_domain={quote(required_domain, safe=',')}"
+                    if request_mfa:
+                        auth_url += "&session_required_mfa=true"
 
                 print(f"\n1. Open your browser to: {auth_url}")
                 print("2. Log in and copy the authorization code.")

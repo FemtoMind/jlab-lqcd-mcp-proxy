@@ -2536,6 +2536,12 @@ python3 /path/to/my_mcp_server.py
           if (forcePrompt) {
             authUrl += "&prompt=login";
           }
+          if (authInfoCache.session_required_single_domain) {
+            authUrl += `&session_required_single_domain=${encodeURIComponent(authInfoCache.session_required_single_domain)}`;
+            if (authInfoCache.request_mfa) {
+              authUrl += "&session_required_mfa=true";
+            }
+          }
 
           window.open(authUrl, "_blank");
           document.getElementById("globus-code-exchange-panel").style.display = "flex";

@@ -144,6 +144,8 @@ async def do_login(proxy_url: str, verify_ssl: bool) -> str:
     scope = ""
     globus_rs_id = ""
     globus_rs_scope_suffix = ""
+    request_mfa = False
+    required_domain = ""
 
     async with httpx.AsyncClient(verify=verify_ssl, timeout=30.0) as client:
         try:
@@ -157,6 +159,8 @@ async def do_login(proxy_url: str, verify_ssl: bool) -> str:
                 scope = info_data.get("scope", "")
                 globus_rs_id = info_data.get("globus_rs_id", "")
                 globus_rs_scope_suffix = info_data.get("globus_rs_scope_suffix", "")
+                request_mfa = bool(info_data.get("request_mfa", False))
+                required_domain = str(info_data.get("session_required_single_domain", "") or "").strip()
         except Exception:
             pass
 
@@ -179,6 +183,11 @@ async def do_login(proxy_url: str, verify_ssl: bool) -> str:
                 f"&code_challenge_method=S256"
                 f"&prompt=login"
             )
+            if required_domain:
+                from urllib.parse import quote
+                auth_url += f"&session_required_single_domain={quote(required_domain, safe=',')}"
+                if request_mfa:
+                    auth_url += "&session_required_mfa=true"
             
             panel = Panel(
                 f"1. Open your browser to: [bold green]{auth_url}[/bold green]\n"

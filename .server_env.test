@@ -49,6 +49,8 @@ MCP_OAUTH_REQUIRE_CONSENT=true
 MCP_OAUTH_PROTECT_CLOUD=true
 MCP_OAUTH_STORAGE_DIR=/home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/oauth_store
 MCP_OAUTH_JWT_SIGNING_KEY=
+# Require interactive Globus re-authentication after 12 hours (43200s) regardless of token refresh
+GLOBUS_MAX_AUTH_AGE_SECONDS=43200
 # Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
 MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.0/8,::1/128,192.168.86.0/24
 # Require single-use proxy-minted X-MCP-Registration-Token header + live squeue check + port range on POST /server

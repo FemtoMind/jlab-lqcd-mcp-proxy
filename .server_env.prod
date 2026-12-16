@@ -46,6 +46,8 @@ MCP_OAUTH_REQUIRE_CONSENT=true
 MCP_OAUTH_PROTECT_CLOUD=true
 MCP_OAUTH_STORAGE_DIR=/usr/local/lqcd_proxy/run/oauth_store
 MCP_OAUTH_JWT_SIGNING_KEY=
+# Require interactive Globus re-authentication after 12 hours (43200s) regardless of token refresh
+GLOBUS_MAX_AUTH_AGE_SECONDS=43200
 # Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
 # Defaults to loopback-only if unset; add additional JLab compute subnets comma-separated if needed.
 MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.0/8,::1/128,129.57.126.0/24

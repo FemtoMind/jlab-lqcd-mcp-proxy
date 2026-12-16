@@ -652,6 +652,26 @@ def build_mcp_oauth_provider(mount_path: str = "/jlab") -> Optional[MultiAuth]:
     if provider_name == "globus":
         # Request refresh tokens from Globus Auth so Codex Desktop stays signed in
         extra_authorize_params["access_type"] = "offline"
+        request_mfa = (
+            os.getenv("GLOBUS_REQUEST_MFA", "").strip().lower() == "true"
+            or os.getenv("GLOBUS_REQUIRE_MFA", "false").strip().lower() == "true"
+        )
+        required_domain = (
+            os.getenv("GLOBUS_SESSION_REQUIRED_DOMAIN", "").strip()
+            or os.getenv("GLOBUS_ALLOWED_IDP_DOMAINS", "").strip()
+        )
+        if required_domain:
+            extra_authorize_params["session_required_single_domain"] = required_domain
+        if request_mfa:
+            if required_domain:
+                extra_authorize_params["session_required_mfa"] = "true"
+                lqcd_logger.info(
+                    f"Globus OAuth 2.1 proxy configured to request MFA (session_required_mfa=true, session_required_single_domain={required_domain})."
+                )
+            else:
+                lqcd_logger.warning(
+                    "GLOBUS_REQUEST_MFA=true requires GLOBUS_SESSION_REQUIRED_DOMAIN (e.g. 'jlab.org') for Globus Auth; skipping session_required_mfa."
+                )
 
     token_verifier = LQCDTokenVerifier(base_url=proxy_base_url)
 
