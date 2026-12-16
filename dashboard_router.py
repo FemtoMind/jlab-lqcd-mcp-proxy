@@ -216,8 +216,11 @@ async def logout_dashboard_session(
 @dashboard_router.get("/help.html", response_class=HTMLResponse)
 @dashboard_router.get("/howto", response_class=HTMLResponse)
 @dashboard_router.get("/howto.html", response_class=HTMLResponse)
-async def serve_guide_page(request: Request):
-    """Serve the documentation guide HTML."""
+async def serve_guide_page(
+    request: Request,
+    current_user: str = Depends(get_dashboard_user),
+):
+    """Serve the documentation guide HTML (authenticated users only)."""
     if not os.path.isfile(STATIC_GUIDE_HTML_PATH):
         raise HTTPException(
             status_code=404,
@@ -225,7 +228,13 @@ async def serve_guide_page(request: Request):
         )
     with open(STATIC_GUIDE_HTML_PATH, "r", encoding="utf-8") as f:
         html_content = f.read()
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(
+        content=html_content,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 # --- REST API Endpoints ---

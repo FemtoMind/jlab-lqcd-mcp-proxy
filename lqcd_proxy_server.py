@@ -318,6 +318,7 @@ if lqcd_mcp_settings.is_fastmcp_version_3 == False:
     lqcd_mcp_main._list_tools = filtered_list_tools
 
 # Include the Slurm MCP Web Dashboard router before mounting /jlab
+from dashboard_auth import get_dashboard_user
 from dashboard_router import dashboard_router, STATIC_GUIDE_HTML_PATH
 proxy_app.include_router(dashboard_router)
 
@@ -328,8 +329,11 @@ proxy_app.include_router(dashboard_router)
 @proxy_app.get("/help.html", response_class=HTMLResponse)
 @proxy_app.get("/howto", response_class=HTMLResponse)
 @proxy_app.get("/howto.html", response_class=HTMLResponse)
-async def proxy_serve_guide_page(request: Request):
-    """Serve user documentation guide HTML."""
+async def proxy_serve_guide_page(
+    request: Request,
+    current_user: str = Depends(get_dashboard_user),
+):
+    """Serve user documentation guide HTML (authenticated users only)."""
     if not os.path.isfile(STATIC_GUIDE_HTML_PATH):
         raise HTTPException(
             status_code=404,
@@ -337,7 +341,13 @@ async def proxy_serve_guide_page(request: Request):
         )
     with open(STATIC_GUIDE_HTML_PATH, "r", encoding="utf-8") as f:
         html_content = f.read()
-    return HTMLResponse(content=html_content)
+    return HTMLResponse(
+        content=html_content,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 # Mount the main mcp server
@@ -469,14 +479,60 @@ def require_registration_subnet(request: Request) -> str:
     return client_host
 
 
+_registration_port_min: int = int(os.getenv("MCP_REGISTRATION_PORT_MIN", "8000"))
+_registration_port_max: int = int(os.getenv("MCP_REGISTRATION_PORT_MAX", "8100"))
+if _registration_port_min > _registration_port_max:
+    _registration_port_min, _registration_port_max = (
+        _registration_port_max,
+        _registration_port_min,
+    )
+
+
 async def _validate_registration_server_url(server_url: str) -> list[str]:
-    """Ensure registered backend server_url uses http(s) and points to an allowed subnet.
+    """Ensure registered backend server_url uses http(s), an allowed port range
+    (default 8000-8100), and points to an allowed subnet.
     Returns normalized resolved IP strings."""
     parsed = urlparse(server_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(
             status_code=400,
             detail="Invalid server_url: must be a valid http or https URL with a host.",
+        )
+
+    try:
+        effective_port = parsed.port
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid server_url: malformed port number.",
+        )
+    if effective_port is None:
+        effective_port = 443 if parsed.scheme == "https" else 80
+
+    if not (_registration_port_min <= effective_port <= _registration_port_max):
+        detail = (
+            f"Rejected server_url '{server_url}': port {effective_port} is outside "
+            f"allowed registration port range {_registration_port_min}-{_registration_port_max}."
+        )
+        lqcd_logger.warning(f"SECURITY ALERT: {detail}")
+        log_security_event(
+            "unauthorized_server_registration",
+            detail,
+            severity="HIGH",
+            action="blocked",
+            status_code=403,
+            metadata={
+                "server_url": server_url,
+                "port": effective_port,
+                "allowed_port_range": f"{_registration_port_min}-{_registration_port_max}",
+            },
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Forbidden: server_url port {effective_port} is outside allowed range "
+                f"{_registration_port_min}-{_registration_port_max}."
+            ),
         )
 
     host = parsed.hostname

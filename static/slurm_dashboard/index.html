@@ -750,7 +750,7 @@
         <button class="btn btn-secondary btn-sm" id="btn-refresh" onclick="manualRefresh()" title="Click to refresh immediately and resume auto-refresh">
           🔄 Refresh (<span id="refresh-timer">30s</span>)
         </button>
-        <a class="btn btn-secondary btn-sm" href="/guide.html" target="_blank" title="Open User Guide & Documentation" style="text-decoration: none; display: inline-flex; align-items: center; gap: 4px;">
+        <a class="btn btn-secondary btn-sm" href="/jlab/lqcd/mcp/dashboard/guide" target="_blank" onclick="return openGuidePage(event)" title="Open User Guide & Documentation" style="text-decoration: none; display: inline-flex; align-items: center; gap: 4px;">
           📖 Guide
         </a>
         <button class="btn btn-secondary btn-sm" id="btn-export-mcp" onclick="openExportMcpModal()" title="Export MCP Client Configuration (VS Code, Antigravity, Cursor, Claude)" style="display: none;">
@@ -1566,6 +1566,32 @@
         headers["Authorization"] = `Bearer ${authToken}`;
       }
       return headers;
+    }
+
+    async function openGuidePage(event) {
+      // If authenticated via HttpOnly session cookie (no in-tab Bearer token),
+      // let the browser follow the normal /jlab/lqcd/mcp/dashboard/guide link.
+      if (!authToken) {
+        return true;
+      }
+      if (event) event.preventDefault();
+      try {
+        const res = await fetch(`${API_BASE}/guide`, {
+          credentials: "same-origin",
+          headers: { "Authorization": `Bearer ${authToken}` }
+        });
+        if (!res.ok) {
+          showToast("🔒 Please sign in to view the User Guide.");
+          return false;
+        }
+        const html = await res.text();
+        const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+        const blobUrl = URL.createObjectURL(blob);
+        window.open(blobUrl, "_blank", "noopener");
+      } catch (err) {
+        showToast("❌ Failed to open User Guide: " + err.message);
+      }
+      return false;
     }
 
     async function fetchDashboardData() {
