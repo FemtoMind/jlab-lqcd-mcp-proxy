@@ -527,6 +527,9 @@ async def _validate_registration_server_url(server_url: str) -> list[str]:
 _verify_registration_slurm = (
     os.getenv("MCP_REGISTRATION_VERIFY_SLURM", "true").lower() == "true"
 )
+_require_registration_token = (
+    os.getenv("MCP_REGISTRATION_REQUIRE_TOKEN", "true").lower() == "true"
+)
 
 
 async def _verify_registration_with_slurm(
@@ -592,122 +595,153 @@ async def _verify_registration_with_slurm(
             {"mcp_name": mcp_name, "owner": owner, "job_id": parsed_job_id},
         )
 
-    if not _verify_registration_slurm:
-        return
-
-    # Query Slurm directly to verify job exists, is RUNNING, matches owner/name, and node IP matches
-    try:
-        squeue_out = await run_slurm_command(
-            ["squeue", f"--job={parsed_job_id}", "--format=%u|%j|%T|%N", "-h"]
-        )
-    except Exception as e:
-        _reject(
-            403,
-            f"Failed to verify Slurm job {parsed_job_id} during registration: {e}",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+    # Pre-registration handshake check (before invoking squeue, so bogus/rogue calls fail fast)
+    reg_token = ""
+    reg_mgr = None
+    if _require_registration_token:
+        from registration_tokens import (
+            REGISTRATION_TOKEN_HEADER,
+            get_registration_token_manager,
         )
 
-    lines = [ln.strip() for ln in squeue_out.splitlines() if ln.strip()]
-    if not lines:
-        _reject(
-            403,
-            f"Slurm job {parsed_job_id} is not active in squeue; rejecting registration for '{mcp_name}'.",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+        reg_mgr = get_registration_token_manager()
+        reg_token = (request.headers.get(REGISTRATION_TOKEN_HEADER) or "").strip()
+        tok_ok, tok_reason = await reg_mgr.validate_token(
+            reg_token, mcp_name=mcp_name, owner=owner, job_id=parsed_job_id
+        )
+        if not tok_ok:
+            _reject(
+                403,
+                f"Registration token rejected for '{mcp_name}' (job {parsed_job_id}, owner '{owner}'): {tok_reason}",
+                {"mcp_name": mcp_name, "owner": owner, "job_id": parsed_job_id, "reason": tok_reason},
+            )
+
+    if _verify_registration_slurm:
+        # Query Slurm directly to verify job exists, is RUNNING, matches owner/name, and node IP matches
+        try:
+            squeue_out = await run_slurm_command(
+                ["squeue", f"--job={parsed_job_id}", "--format=%u|%j|%T|%N", "-h"]
+            )
+        except Exception as e:
+            _reject(
+                403,
+                f"Failed to verify Slurm job {parsed_job_id} during registration: {e}",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id},
+            )
+
+        lines = [ln.strip() for ln in squeue_out.splitlines() if ln.strip()]
+        if not lines:
+            _reject(
+                403,
+                f"Slurm job {parsed_job_id} is not active in squeue; rejecting registration for '{mcp_name}'.",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id},
+            )
+
+        parts = lines[0].split("|")
+        if len(parts) < 4:
+            _reject(
+                403,
+                f"Unexpected squeue output while verifying job {parsed_job_id}.",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id},
+            )
+
+        slurm_user, slurm_job_name, slurm_state, slurm_nodelist = (
+            parts[0].strip(),
+            parts[1].strip(),
+            parts[2].strip(),
+            parts[3].strip(),
         )
 
-    parts = lines[0].split("|")
-    if len(parts) < 4:
-        _reject(
-            403,
-            f"Unexpected squeue output while verifying job {parsed_job_id}.",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id},
+        if slurm_state != "RUNNING":
+            _reject(
+                403,
+                f"Slurm job {parsed_job_id} is in state '{slurm_state}' (must be RUNNING) to register '{mcp_name}'.",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_state": slurm_state},
+            )
+
+        if slurm_user != owner:
+            _reject(
+                403,
+                f"Owner spoof detected: registration claimed owner '{owner}' for Slurm job {parsed_job_id}, actual owner is '{slurm_user}'.",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id, "claimed_owner": owner, "slurm_user": slurm_user},
+            )
+
+        if slurm_job_name != mcp_name:
+            _reject(
+                403,
+                f"Job name mismatch: registration claimed '{mcp_name}' for Slurm job {parsed_job_id}, actual Slurm JobName is '{slurm_job_name}'.",
+                {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_job_name": slurm_job_name},
+            )
+
+        # Expand allocated Slurm compute node hostnames and verify server_url/client IPs match
+        if slurm_nodelist and not slurm_nodelist.startswith("("):
+            node_names: list[str] = []
+            if any(ch in slurm_nodelist for ch in ("[", ",")):
+                try:
+                    expanded_out = await run_slurm_command(
+                        ["scontrol", "show", "hostnames", slurm_nodelist]
+                    )
+                    node_names = [n.strip() for n in expanded_out.splitlines() if n.strip()]
+                except Exception as e:
+                    lqcd_logger.warning(f"Could not expand Slurm nodelist '{slurm_nodelist}': {e}")
+            else:
+                node_names = [slurm_nodelist]
+
+            allocated_ips: set[str] = set()
+            for node in node_names:
+                try:
+                    infos = await asyncio.to_thread(socket.getaddrinfo, node, None)
+                    for info in infos:
+                        if info[4] and isinstance(info[4][0], str):
+                            addr = _normalize_ip(info[4][0])
+                            if addr is not None:
+                                allocated_ips.add(str(addr))
+                except socket.gaierror:
+                    pass
+
+            if allocated_ips:
+                # In single-node local test mode, loopback IPs also match the local host
+                def _matches_allocated(ip_str: str) -> bool:
+                    if ip_str in allocated_ips:
+                        return True
+                    if not _jlab_slurm and _is_ip_allowed(ip_str, _LOOPBACK_NETWORKS):
+                        return True
+                    return False
+
+                if not all(_matches_allocated(ip) for ip in resolved_server_ips):
+                    _reject(
+                        403,
+                        f"server_url '{server_url}' (IPs: {resolved_server_ips}) does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
+                        {
+                            "mcp_name": mcp_name,
+                            "job_id": parsed_job_id,
+                            "server_ips": resolved_server_ips,
+                            "allocated_ips": sorted(allocated_ips),
+                        },
+                    )
+                if norm_client_ip and not _matches_allocated(norm_client_ip):
+                    _reject(
+                        403,
+                        f"Registration client IP '{norm_client_ip}' does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
+                        {
+                            "mcp_name": mcp_name,
+                            "job_id": parsed_job_id,
+                            "client_ip": norm_client_ip,
+                            "allocated_ips": sorted(allocated_ips),
+                        },
+                    )
+
+    # Atomically consume (burn) the one-time registration token once all checks pass
+    if _require_registration_token and reg_mgr is not None:
+        tok_ok, tok_reason = await reg_mgr.consume_token(
+            reg_token, mcp_name=mcp_name, owner=owner, job_id=parsed_job_id
         )
-
-    slurm_user, slurm_job_name, slurm_state, slurm_nodelist = (
-        parts[0].strip(),
-        parts[1].strip(),
-        parts[2].strip(),
-        parts[3].strip(),
-    )
-
-    if slurm_state != "RUNNING":
-        _reject(
-            403,
-            f"Slurm job {parsed_job_id} is in state '{slurm_state}' (must be RUNNING) to register '{mcp_name}'.",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_state": slurm_state},
-        )
-
-    if slurm_user != owner:
-        _reject(
-            403,
-            f"Owner spoof detected: registration claimed owner '{owner}' for Slurm job {parsed_job_id}, actual owner is '{slurm_user}'.",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id, "claimed_owner": owner, "slurm_user": slurm_user},
-        )
-
-    if slurm_job_name != mcp_name:
-        _reject(
-            403,
-            f"Job name mismatch: registration claimed '{mcp_name}' for Slurm job {parsed_job_id}, actual Slurm JobName is '{slurm_job_name}'.",
-            {"mcp_name": mcp_name, "job_id": parsed_job_id, "slurm_job_name": slurm_job_name},
-        )
-
-    # Expand allocated Slurm compute node hostnames and verify server_url/client IPs match
-    if slurm_nodelist and not slurm_nodelist.startswith("("):
-        node_names: list[str] = []
-        if any(ch in slurm_nodelist for ch in ("[", ",")):
-            try:
-                expanded_out = await run_slurm_command(
-                    ["scontrol", "show", "hostnames", slurm_nodelist]
-                )
-                node_names = [n.strip() for n in expanded_out.splitlines() if n.strip()]
-            except Exception as e:
-                lqcd_logger.warning(f"Could not expand Slurm nodelist '{slurm_nodelist}': {e}")
-        else:
-            node_names = [slurm_nodelist]
-
-        allocated_ips: set[str] = set()
-        for node in node_names:
-            try:
-                infos = await asyncio.to_thread(socket.getaddrinfo, node, None)
-                for info in infos:
-                    if info[4] and isinstance(info[4][0], str):
-                        addr = _normalize_ip(info[4][0])
-                        if addr is not None:
-                            allocated_ips.add(str(addr))
-            except socket.gaierror:
-                pass
-
-        if allocated_ips:
-            # In single-node local test mode, loopback IPs also match the local host
-            def _matches_allocated(ip_str: str) -> bool:
-                if ip_str in allocated_ips:
-                    return True
-                if not _jlab_slurm and _is_ip_allowed(ip_str, _LOOPBACK_NETWORKS):
-                    return True
-                return False
-
-            if not all(_matches_allocated(ip) for ip in resolved_server_ips):
-                _reject(
-                    403,
-                    f"server_url '{server_url}' (IPs: {resolved_server_ips}) does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
-                    {
-                        "mcp_name": mcp_name,
-                        "job_id": parsed_job_id,
-                        "server_ips": resolved_server_ips,
-                        "allocated_ips": sorted(allocated_ips),
-                    },
-                )
-            if norm_client_ip and not _matches_allocated(norm_client_ip):
-                _reject(
-                    403,
-                    f"Registration client IP '{norm_client_ip}' does not match Slurm job {parsed_job_id} allocated nodes {node_names} (IPs: {sorted(allocated_ips)}).",
-                    {
-                        "mcp_name": mcp_name,
-                        "job_id": parsed_job_id,
-                        "client_ip": norm_client_ip,
-                        "allocated_ips": sorted(allocated_ips),
-                    },
-                )
+        if not tok_ok:
+            _reject(
+                403,
+                f"Registration token rejected on commit for '{mcp_name}' (job {parsed_job_id}, owner '{owner}'): {tok_reason}",
+                {"mcp_name": mcp_name, "owner": owner, "job_id": parsed_job_id, "reason": tok_reason},
+            )
 
 
 # Add some endpoints to the proxy server

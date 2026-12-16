@@ -740,6 +740,20 @@ async def launch_dashboard_server(
         if not submission_script.startswith("#!"):
             submission_script = "#!/bin/bash\n" + submission_script
 
+        # Mint and inject a single-use pre-registration token for this MCP launch only
+        from registration_tokens import (
+            get_registration_token_manager,
+            inject_registration_token_into_script,
+        )
+
+        reg_mgr = get_registration_token_manager()
+        reg_token = await reg_mgr.create_pending_token(
+            mcp_name=mcp_name, owner=current_user
+        )
+        script_with_token = inject_registration_token_into_script(
+            submission_script, reg_token
+        )
+
         # Submit via slurm manager
         try:
             pw = pwd.getpwnam(current_user)
@@ -747,13 +761,21 @@ async def launch_dashboard_server(
         except Exception:
             gid = os.getgid()
 
-        jobid = await lqcd_slurm_manager.submit_slurm_job(
-            current_user, gid, mcp_name, submission_script
-        )
+        try:
+            jobid = await lqcd_slurm_manager.submit_slurm_job(
+                current_user, gid, mcp_name, script_with_token
+            )
+        except Exception:
+            await reg_mgr.revoke_token(reg_token)
+            raise
+
         if not jobid:
+            await reg_mgr.revoke_token(reg_token)
             raise HTTPException(
                 status_code=500, detail="Failed to submit Slurm job to cluster. Please check script syntax and user permissions."
             )
+
+        await reg_mgr.bind_job_id(reg_token, int(jobid))
 
         # Register in tracking map
         new_server = cdata.SlurmMcpServer(

@@ -919,6 +919,13 @@ class SlurmSpawner:
 
         try:
             stdout_str = await run_slurm_command(["scancel", str(job_id)])
+            try:
+                from registration_tokens import get_registration_token_manager
+
+                if str(job_id).isdigit():
+                    await get_registration_token_manager().revoke_for_job(int(job_id))
+            except Exception:
+                pass
             lqcd_logger.info(f"Successfully executed scancel command for job: {job_id}")
             output = stdout_str.strip()
             if output not in (None, ""):  # scancel return nothing if success
@@ -2142,16 +2149,36 @@ async def submit_mcp_server_as_slurm_job(
         backend_mcp_server.error_message = err_msg
         return backend_mcp_server
 
+    # Mint and inject a single-use pre-registration token for this MCP launch only
+    from registration_tokens import (
+        get_registration_token_manager,
+        inject_registration_token_into_script,
+    )
+
+    reg_mgr = get_registration_token_manager()
+    reg_token = await reg_mgr.create_pending_token(mcp_name=mcp_name, owner=user)
+    script_with_token = inject_registration_token_into_script(
+        submission_script, reg_token
+    )
+
     # submit job using the script
     gid = pwd.getpwnam(user).pw_gid  # get the group id of the user
-    jobid = await lqcd_slurm_manager.submit_slurm_job(
-        user, gid, mcp_name, submission_script
-    )
+    try:
+        jobid = await lqcd_slurm_manager.submit_slurm_job(
+            user, gid, mcp_name, script_with_token
+        )
+    except Exception:
+        await reg_mgr.revoke_token(reg_token)
+        raise
+
     if jobid is None:
+        await reg_mgr.revoke_token(reg_token)
         lqcd_logger.error("Failed to submit a slurm job.")
         await ctx.error("Failed to submit a slurm job.")
         backend_mcp_server.error_message = "Failed to submit a slurm job."
         return backend_mcp_server
+
+    await reg_mgr.bind_job_id(reg_token, int(jobid))
 
     lqcd_logger.info("User {} submitted a slurm job: {}".format(user, jobid))
     await ctx.info("User {} submitted a slurm job: {}".format(user, jobid))

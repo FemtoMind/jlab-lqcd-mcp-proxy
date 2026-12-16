@@ -37,9 +37,29 @@ def get_process_owner() -> str | None:
 
 # Register slurm mcp server to slurm manager
 # This function is called by mcp server launched as a slurm job
+_CACHED_REGISTRATION_TOKEN: str | None = None
+_REGISTRATION_TOKEN_ENV = "MCP_REGISTRATION_TOKEN"
+_REGISTRATION_TOKEN_HEADER = "X-MCP-Registration-Token"
+
+
+def _pop_registration_token() -> str | None:
+    """
+    Read and remove MCP_REGISTRATION_TOKEN from os.environ on first use so child
+    processes (e.g. Codex tools) cannot read it, while keeping it in module RAM
+    for transient retry attempts until registration succeeds.
+    """
+    global _CACHED_REGISTRATION_TOKEN
+    if _CACHED_REGISTRATION_TOKEN is None:
+        env_tok = os.environ.pop(_REGISTRATION_TOKEN_ENV, None)
+        if env_tok and env_tok.strip():
+            _CACHED_REGISTRATION_TOKEN = env_tok.strip()
+    return _CACHED_REGISTRATION_TOKEN
+
+
 async def register_mcp_slurm_server(
     proxy_url: str, mcp_name: str, server_url: str
 ) -> dict | None:
+    global _CACHED_REGISTRATION_TOKEN
     owner: str | None = get_process_owner()
     if owner is None:
         print("Error getting process owner")
@@ -57,6 +77,11 @@ async def register_mcp_slurm_server(
             )
             return None
 
+        reg_token = _pop_registration_token()
+        headers: dict[str, str] = {}
+        if reg_token:
+            headers[_REGISTRATION_TOKEN_HEADER] = reg_token
+
         # Send a POST request to the proxy server
         print(
             f"Registering slurm mcp server '{mcp_name}' to slurm manager at {proxy_url}..."
@@ -70,8 +95,11 @@ async def register_mcp_slurm_server(
                 "job_id": job_id,
                 "job_name": job_name,
             },
+            headers=headers,
         )
         response.raise_for_status()
+        # Wipe token from process memory once registration succeeds
+        _CACHED_REGISTRATION_TOKEN = None
         return response.json()
     except httpx.RequestError as e:
         print(f"Error registering slurm mcp server: {e}")

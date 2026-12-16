@@ -49,6 +49,9 @@ MCP_OAUTH_JWT_SIGNING_KEY=
 # Allowed CIDRs for POST /server Slurm MCP backend registration (source IP and server_url host)
 # Defaults to loopback-only if unset; add additional JLab compute subnets comma-separated if needed.
 MCP_REGISTRATION_ALLOWED_CIDRS=127.0.0.0/8,::1/128,129.57.126.0/24
+# Require single-use proxy-minted X-MCP-Registration-Token header + live squeue check on POST /server
+MCP_REGISTRATION_REQUIRE_TOKEN=true
+MCP_REGISTRATION_VERIFY_SLURM=true
 # Note: CODEX_RUN_WAIT_TIMEOUT=30 (default wait time before slurm_codex_run/slurm_codex_start continues in background)
 # is read by codex_mcp_server.py in the Slurm job environment (or via --wait-timeout / per-call wait_timeout).
 # Debug mode
