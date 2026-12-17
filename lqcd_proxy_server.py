@@ -46,10 +46,54 @@ from lqcd_mcp_settings import load_server_env
 # load .server_env file
 _env_file_path = load_server_env(override=True)
 
+
+def _apply_systemd_credentials() -> None:
+    """
+    When launched by systemd with LoadCredentialEncrypted=, override secret paths
+    and GLOBUS_RS_SECRET from the private in-memory $CREDENTIALS_DIRECTORY so
+    plaintext secrets never need to exist on disk under /usr/local/lqcd_proxy/.
+    """
+    cred_dir = (os.getenv("CREDENTIALS_DIRECTORY") or "").strip()
+    if not cred_dir or not os.path.isdir(cred_dir):
+        return
+
+    privkey_cred = os.path.join(cred_dir, "privkey")
+    if os.path.isfile(privkey_cred):
+        os.environ["PROXY_KEY_FILE"] = privkey_cred
+        lqcd_logger.info(
+            "Loaded TLS private key path from systemd encrypted credential (in-memory)."
+        )
+
+    oidc_cred = os.path.join(cred_dir, "oidc")
+    if os.path.isfile(oidc_cred):
+        os.environ["LQCDMCP_OIDC_INFO_FILE"] = oidc_cred
+        lqcd_logger.info(
+            "Loaded OIDC config path from systemd encrypted credential (in-memory)."
+        )
+
+    rs_secret_cred = os.path.join(cred_dir, "globus_rs_secret")
+    if os.path.isfile(rs_secret_cred):
+        try:
+            with open(rs_secret_cred, "r", encoding="utf-8") as f:
+                rs_secret_val = f.read().strip()
+            if rs_secret_val:
+                os.environ["GLOBUS_RS_SECRET"] = rs_secret_val
+                lqcd_logger.info(
+                    "Loaded GLOBUS_RS_SECRET from systemd encrypted credential (in-memory)."
+                )
+        except OSError as e:
+            lqcd_logger.error(
+                f"Failed reading globus_rs_secret from systemd credentials: {e}"
+            )
+
+
 # check log file name
 log_file_name = os.getenv("PROXY_LOG_FILE")
 if log_file_name:
     setup_lqcd_file_logger(log_file_name)
+
+# Apply systemd encrypted credentials AFTER load_server_env(override=True) and logger init
+_apply_systemd_credentials()
 
 # initialize dedicated security.log (JSON Lines for Splunk) and reload rate limits from .server_env
 setup_security_logger()

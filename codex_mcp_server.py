@@ -349,6 +349,7 @@ _DENIED_PATH_COMPONENTS: frozenset[str] = frozenset(
         ".globusonline",
         ".docker",
         ".codex",
+        ".litellm",
     }
 )
 
@@ -410,6 +411,8 @@ _DENIED_SYSTEM_PREFIXES: tuple[Path, ...] = tuple(
         "/etc/sudoers.d",
         "/etc/munge",
         "/usr/local/lqcd_proxy",
+        "/run/credentials",
+        "/etc/credstore.encrypted",
     )
 )
 

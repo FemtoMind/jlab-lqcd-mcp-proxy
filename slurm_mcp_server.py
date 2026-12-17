@@ -85,6 +85,8 @@ _FORBIDDEN_PATH_PREFIXES: tuple[str, ...] = tuple(
                 "/lib",
                 "/lib64",
                 "/usr/local/lqcd_proxy",
+                "/run/credentials",
+                "/etc/credstore.encrypted",
                 os.path.dirname(os.path.abspath(__file__)),
             )
             if p

@@ -831,25 +831,31 @@ uv tool install 'litellm[cli]'</code></pre>
           <div class="step-item">
             <div class="step-num">2</div>
             <div class="step-body">
-              <div class="step-title">Configure JLab LiteLLM Endpoint</div>
+              <div class="step-title">Authenticate with JLab LiteLLM Endpoint</div>
               <p style="color: var(--text-muted); font-size: 0.875rem;">
-                Jefferson Lab hosts a dedicated LiteLLM proxy at <code>https://api.delphi.jlab.org</code>. Set the proxy URL and verify which models your API key has permission to access:
+                Jefferson Lab hosts a dedicated LiteLLM proxy at <code>https://api.delphi.jlab.org</code>. If you do not have a static API key (<code>sk-...</code>), run <code>lite login</code> from an interactive terminal to obtain a 24-hour SSO session token (<code>litellm_login_...</code>), then retrieve it with <code>lite auth print-token</code>:
               </p>
               <div class="code-wrapper">
                 <div class="code-header">
-                  <span>LiteLLM Configuration</span>
+                  <span>LiteLLM SSO Login &amp; Token Retrieval (24-Hour Session Key)</span>
                   <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                 </div>
-                <pre><code># Point to JLab LiteLLM proxy
+                <pre><code># Point to JLab LiteLLM proxy (or save once: lite config set base_url https://api.delphi.jlab.org)
 export LITELLM_PROXY_URL="https://api.delphi.jlab.org"
-export LITELLM_PROXY_API_KEY="sk-..."  # Your JLab LiteLLM key
 
-# Check accessible models
-lite models list
+# Sign in via browser SSO (prints a URL + code if on a remote login node)
+lite login
 
-# Run interactive Codex session directly using LiteLLM
-lite codex</code></pre>
+# Print the 24-hour session token (litellm_login_...) to pass to slurm_codex_configure
+lite auth print-token
+
+# Optional: check login status / expiry and accessible models
+lite whoami
+lite models list</code></pre>
               </div>
+              <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">
+                💡 <em>Shared <code>$HOME</code> Alternative:</em> If your login node and Slurm compute nodes share <code>$HOME</code>, running <code>LITELLM_CLI_DISABLE_KEYRING=1 lite login</code> stores the token in <code>~/.litellm/token.json</code> (mode <code>0600</code>) instead of a local OS keychain so compute nodes can read it automatically when <code>LITELLM_PROXY_URL</code> (or <code>lite config set base_url</code>) matches.
+              </p>
             </div>
           </div>
 
@@ -906,13 +912,14 @@ python3 /home/chen/amsc/fastmcp/jlab-lqcd-mcp-proxy-vscode/codex_mcp_server.py \
   "cli_command": "lite codex",
   "workdir": "/path/to/my/project",
   "extra_env": {
-    "LITELLM_PROXY_API_KEY": "sk-your-jlab-key",
+    "LITELLM_PROXY_URL": "https://api.delphi.jlab.org",
+    "LITELLM_PROXY_API_KEY": "litellm_login_... or sk-your-jlab-key",
     "GITHUB_TOKEN": "ghp_your_pat_token"
   }
 }</code></pre>
               </div>
               <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 6px;">
-                <code>extra_env</code> supports JSON dictionaries, strings, or <code>KEY=VALUE</code> multi-line pairs. All environment variables are kept in memory on the compute node.
+                <code>extra_env</code> supports JSON dictionaries, strings, or <code>KEY=VALUE</code> multi-line pairs. All environment variables are kept in memory on the compute node. Both static <code>sk-...</code> keys and 24-hour <code>litellm_login_...</code> tokens from <code>lite auth print-token</code> work in <code>LITELLM_PROXY_API_KEY</code>; when a 24-hour token expires, run <code>lite login</code> again and re-call <code>slurm_codex_configure</code> without restarting the Slurm job.
               </p>
             </div>
           </div>
